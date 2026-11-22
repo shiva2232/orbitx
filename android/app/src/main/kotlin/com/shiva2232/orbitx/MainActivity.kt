@@ -212,30 +212,40 @@ class MainActivity : FlutterActivity() {
                 "startFrps" -> {
                     val config = call.argument<String>("config")
                     if (config != null) {
-                        Frpwrapper.startFrps(config) // Go backgrounds this automatically
-                        result.success("FRPS Starting")
+                        runFrpOperation(result, "startFrps") {
+                            Frpwrapper.startFrps(config)
+                            "FRPS Starting"
+                        }
                     } else result.error("ARG_ERR", "Config missing", null)
                 }
                 "stopFrps" -> {
-                    Frpwrapper.stopFrps()
-                    result.success("FRPS Stopped")
+                    runFrpOperation(result, "stopFrps") {
+                        Frpwrapper.stopFrps()
+                        "FRPS Stopped"
+                    }
                 }
                 "startFrpc" -> {
                     val config = call.argument<String>("config")
                     if (config != null) {
-                        Frpwrapper.startFrpc(config)
-                        result.success("FRPC Starting")
+                        runFrpOperation(result, "startFrpc") {
+                            Frpwrapper.startFrpc(config)
+                            "FRPC Starting"
+                        }
                     } else result.error("ARG_ERR", "Config missing", null)
                 }
                 "stopFrpc" -> {
-                    Frpwrapper.stopFrpc()
-                    result.success("FRPC Stopped")
+                    runFrpOperation(result, "stopFrpc") {
+                        Frpwrapper.stopFrpc()
+                        "FRPC Stopped"
+                    }
                 }
-                "isFrpsRunning" -> result.success(Frpwrapper.isFrpsRunning())
-                "isFrpcRunning" -> result.success(Frpwrapper.isFrpcRunning())
+                "isFrpsRunning" ->
+                    runFrpOperation(result, "isFrpsRunning") { Frpwrapper.isFrpsRunning() }
+                "isFrpcRunning" ->
+                    runFrpOperation(result, "isFrpcRunning") { Frpwrapper.isFrpcRunning() }
                 "checkPort" -> {
                     val port = call.argument<Int>("port") ?: 0
-                    result.success(Frpwrapper.checkPort(port))
+                    runFrpOperation(result, "checkPort") { Frpwrapper.checkPort(port) }
                 }
                 else -> result.notImplemented()
             }
@@ -388,6 +398,38 @@ class MainActivity : FlutterActivity() {
             startForegroundService(intent)
         } else {
             startService(intent)
+        }
+    }
+
+    private fun runFrpOperation(
+        result: MethodChannel.Result,
+        operationName: String,
+        operation: () -> Any?,
+    ) {
+        thread(name = "orbitx-$operationName") {
+            try {
+                val value = operation()
+                runOnUiThread { result.success(value) }
+            } catch (error: Exception) {
+                reportFrpOperationFailure(result, operationName, error)
+            } catch (error: LinkageError) {
+                reportFrpOperationFailure(result, operationName, error)
+            }
+        }
+    }
+
+    private fun reportFrpOperationFailure(
+        result: MethodChannel.Result,
+        operationName: String,
+        error: Throwable,
+    ) {
+        Log.e("MainActivity", "FRP $operationName failed", error)
+        runOnUiThread {
+            result.error(
+                "FRP_OPERATION_FAILED",
+                "FRP $operationName failed: ${error.message ?: "native error"}",
+                null,
+            )
         }
     }
 
