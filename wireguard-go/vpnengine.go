@@ -1,8 +1,14 @@
 package main
 
 /*
+#cgo LDFLAGS: -llog
 #include <stdlib.h>
 #include <jni.h>
+#include <android/log.h>
+
+static void OrbitXLog(int priority, const char* message) {
+	__android_log_write(priority, "OrbitXGo", message);
+}
 
 static JavaVM* vpn_jvm = NULL;
 static jclass home_vpn_service_class = NULL;
@@ -101,12 +107,15 @@ import (
 )
 
 var (
-	mu           sync.Mutex
-	engineMu     sync.Mutex
-	tunFd        int
-	wgDevice     *device.Device
-	cancelFn     context.CancelFunc
-	status       = map[string]interface{}{"state": "DISCONNECTED"}
+	mu       sync.Mutex
+	engineMu sync.Mutex
+	tunFd    int
+	wgDevice *device.Device
+	cancelFn context.CancelFunc
+	status   = map[string]interface{}{
+		"state": "DISCONNECTED",
+		"stage": "stopped",
+	}
 	firebaseDB   = "https://orbitx-os-default-rtdb.asia-southeast1.firebasedatabase.app"
 	stunBind     *conn.StdNetBind
 	stunAddr     *net.UDPAddr
@@ -119,7 +128,25 @@ var (
 	presharedKey [32]byte
 )
 
+type androidLogWriter struct{}
+
+func (androidLogWriter) Write(message []byte) (int, error) {
+	line := strings.TrimRight(string(message), "\r\n")
+	if line != "" {
+		logToAndroid(C.ANDROID_LOG_INFO, line)
+	}
+	return len(message), nil
+}
+
+func logToAndroid(priority C.int, message string) {
+	value := C.CString(message)
+	defer C.free(unsafe.Pointer(value))
+	C.OrbitXLog(priority, value)
+}
+
 func init() {
+	log.SetFlags(0)
+	log.SetOutput(androidLogWriter{})
 	// Register socket protector to ensure Go network traffic bypasses the VPN tunnel
 	conn.RegisterControlFn(func(network, address string, c syscall.RawConn) error {
 		return c.Control(func(fd uintptr) {
@@ -137,6 +164,8 @@ func SubmitTunFd(fd C.int) C.int {
 	defer mu.Unlock()
 	tunFd = int(fd)
 	status["state"] = "TUN_READY"
+	status["stage"] = "tun_ready"
+	status["lastError"] = ""
 	return 0
 }
 
@@ -190,6 +219,7 @@ func StartEngine(cpair *C.char, crole *C.char, csecret *C.char) C.int {
 		C.free(unsafe.Pointer(csecret))
 	}
 	if pair == "" || secret == "" {
+		recordError("configuration", fmt.Errorf("pairing hash and pre-shared secret are required"), "")
 		return -1
 	}
 	deriveIdentity(pair, role, secret)
@@ -198,6 +228,7 @@ func StartEngine(cpair *C.char, crole *C.char, csecret *C.char) C.int {
 	mu.Lock()
 	if tunFd <= 0 {
 		mu.Unlock()
+		recordError("tun", fmt.Errorf("VPN service did not provide a TUN descriptor"), "")
 		return -2
 	}
 	if cancelFn != nil {
@@ -213,7 +244,7 @@ func StartEngine(cpair *C.char, crole *C.char, csecret *C.char) C.int {
 	// from ever reaching its Firebase bootstrap publish.
 	tunDev, _, err := tun.CreateUnmonitoredTUNFromFD(tunFd)
 	if err != nil {
-		log.Printf("[vpnengine] CreateTUN failed: %v", err)
+		recordError("create_tun", err, "")
 		return -3
 	}
 
@@ -221,9 +252,17 @@ func StartEngine(cpair *C.char, crole *C.char, csecret *C.char) C.int {
 	stdBind, ok := bind.(*conn.StdNetBind)
 	if !ok {
 		tunDev.Close()
+		recordError("udp_bind", fmt.Errorf("default bind is not a UDP bind"), "")
 		return -4
 	}
-	logger := device.NewLogger(device.LogLevelVerbose, "VPN_GO: ")
+	logger := &device.Logger{
+		Verbosef: func(format string, args ...any) {
+			logToAndroid(C.ANDROID_LOG_DEBUG, fmt.Sprintf("WireGuard: "+format, args...))
+		},
+		Errorf: func(format string, args ...any) {
+			logToAndroid(C.ANDROID_LOG_ERROR, fmt.Sprintf("WireGuard: "+format, args...))
+		},
+	}
 	wgDev := device.NewDevice(tunDev, bind, logger)
 	var restartOnce sync.Once
 	wgDev.UnknownPacketHandler = func(_ conn.Endpoint) {
@@ -237,25 +276,47 @@ func StartEngine(cpair *C.char, crole *C.char, csecret *C.char) C.int {
 	wgDevice = wgDev
 	stunBind = stdBind
 	status["state"] = "CONNECTING"
+	status["stage"] = "starting_wireguard"
+	status["lastError"] = ""
 	status["restartRequested"] = false
+	status["peerEndpointReady"] = false
+	status["peerFeedConnected"] = false
+	status["localEndpointState"] = "waiting"
+	status["stunState"] = "resolving"
+	delete(status, "peerIp")
+	delete(status, "peerPort")
+	delete(status, "peerPublicKey")
+	delete(status, "publicIp")
+	delete(status, "publicPort")
 	mu.Unlock()
 
+	log.Printf("[vpnengine] TUN attached; initializing WireGuard")
 	if err := wgDev.IpcSet("listen_port=0\n"); err != nil {
+		recordError("wireguard_configure", err, "")
 		wgDev.Close()
 		return -5
 	}
 	if err := wgDev.Up(); err != nil {
+		recordError("wireguard_start", err, "")
 		wgDev.Close()
 		return -6
 	}
+	updateStatus(map[string]interface{}{"stage": "discovering_endpoint", "lastError": ""})
+	log.Printf("[vpnengine] WireGuard is up; discovering public endpoint and waiting for peer")
 
 	stdBind.OnStunPacket = func(packet []byte, _ *net.UDPAddr) {
 		if ip, port, err := parseStunResponse(packet); err == nil {
 			updateLocalEndpoint(ctx, pair, role, ip, port, localPublicKey)
+		} else {
+			log.Printf("[vpnengine] Could not parse STUN response: %v", err)
 		}
 	}
 	if addr, err := net.ResolveUDPAddr("udp", stunServer); err == nil {
 		stunAddr = addr
+		updateStatus(map[string]interface{}{"stunState": "ready"})
+	} else {
+		updateStatus(map[string]interface{}{"stunState": "resolve_failed"})
+		recordError("stun_resolve", err, "")
 	}
 
 	go heartbeatLoop(ctx, pair, role)
@@ -287,6 +348,7 @@ func StartEngine(cpair *C.char, crole *C.char, csecret *C.char) C.int {
 func applyWireGuardConfig(dev *device.Device, ip string, port int, pubKeyB64 string) {
 	pubKeyBytes, err := base64.StdEncoding.DecodeString(pubKeyB64)
 	if err != nil || len(pubKeyBytes) != 32 {
+		recordError("peer_key", fmt.Errorf("peer public key is not valid base64"), "")
 		return
 	}
 
@@ -298,9 +360,16 @@ func applyWireGuardConfig(dev *device.Device, ip string, port int, pubKeyB64 str
 		privKeyHex, pubKeyHex, pskHex, ip, port)
 
 	if err := dev.IpcSet(uapi); err != nil {
-		log.Printf("[vpnengine] UAPI Error: %v", err)
+		recordError("peer_configure", err, "")
 	} else {
-		updateStatus(map[string]interface{}{"state": "CONNECTING", "peerIp": ip, "peerPort": port})
+		updateStatus(map[string]interface{}{
+			"state":             "CONNECTING",
+			"stage":             "waiting_for_handshake",
+			"peerEndpointReady": true,
+			"peerIp":            ip,
+			"peerPort":          port,
+			"lastError":         "",
+		})
 		log.Printf("[vpnengine] Applied peer configuration: %s:%d; waiting for handshake", ip, port)
 	}
 }
@@ -308,6 +377,7 @@ func applyWireGuardConfig(dev *device.Device, ip string, port int, pubKeyB64 str
 func monitorHandshake(ctx context.Context, dev *device.Device) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	wasConnected := false
 
 	for {
 		select {
@@ -334,8 +404,25 @@ func monitorHandshake(ctx context.Context, dev *device.Device) {
 				state = "CONNECTED"
 			}
 		}
+		mu.Lock()
+		peerEndpointReady, _ := status["peerEndpointReady"].(bool)
+		mu.Unlock()
+		stage := "waiting_for_peer"
+		if peerEndpointReady {
+			stage = "waiting_for_handshake"
+		}
+		if state == "CONNECTED" {
+			stage = "connected"
+			if !wasConnected {
+				log.Printf("[vpnengine] WireGuard peer handshake established")
+			}
+		} else if wasConnected {
+			log.Printf("[vpnengine] WireGuard peer handshake expired; waiting for peer")
+		}
+		wasConnected = state == "CONNECTED"
 		updateStatus(map[string]interface{}{
 			"state":           state,
+			"stage":           stage,
 			"lastHandshakeMs": lastHandshakeMs,
 		})
 	}
@@ -374,7 +461,7 @@ func writeEndpointToFirebase(ctx context.Context, hash, role, ip string, port in
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, bytes.NewReader(b))
 	if err != nil {
-		log.Printf("[vpnengine] Firebase Write Error: %v", err)
+		recordError("endpoint_publish", err, hash)
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -382,19 +469,34 @@ func writeEndpointToFirebase(ctx context.Context, hash, role, ip string, port in
 	client := protectedHTTPClient(10 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
-		log.Printf("[vpnengine] Firebase Write Error: %v", err)
+		recordError("endpoint_publish", err, hash)
 		return
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		log.Printf("[vpnengine] Firebase Write Error: HTTP %s", resp.Status)
+		recordError("endpoint_publish", fmt.Errorf("Firebase returned HTTP %s", resp.Status), hash)
 		return
 	}
+	updateStatus(map[string]interface{}{"localEndpointState": "published", "lastError": ""})
 	log.Printf("[vpnengine] Firebase Updated for %s: %s:%d", role, ip, port)
 }
 
 func listenPeerEndpoint(ctx context.Context, hash, peerRole string) {
 	url := fmt.Sprintf("%s/pairings/%s/%s.json", firebaseDB, hash, normalizeRole(peerRole))
+	lastFailureLog := time.Time{}
+	reportFailure := func(err error) {
+		message := safeErrorMessage(err, hash)
+		updateStatus(map[string]interface{}{
+			"peerFeedConnected": false,
+			"lastError":         message,
+			"lastErrorStage":    "peer_directory",
+		})
+		if time.Since(lastFailureLog) >= 15*time.Second {
+			log.Printf("[vpnengine] Peer directory unavailable: %s", message)
+			lastFailureLog = time.Now()
+		}
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -402,18 +504,41 @@ func listenPeerEndpoint(ctx context.Context, hash, peerRole string) {
 		default:
 		}
 
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			reportFailure(err)
+			time.Sleep(2 * time.Second)
+			continue
+		}
 		req.Header.Set("Accept", "text/event-stream")
 		client := protectedHTTPClient(0)
 		resp, err := client.Do(req)
 		if err != nil {
+			reportFailure(err)
 			time.Sleep(2 * time.Second)
 			continue
 		}
+		if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+			reportFailure(fmt.Errorf("Firebase returned HTTP %s", resp.Status))
+			resp.Body.Close()
+			time.Sleep(2 * time.Second)
+			continue
+		}
+		lastFailureLog = time.Time{}
+		updateStatus(map[string]interface{}{
+			"peerFeedConnected": true,
+			"stage":             "waiting_for_peer",
+			"lastError":         "",
+		})
+		log.Printf("[vpnengine] Peer directory stream connected; waiting for %s endpoint", peerRole)
+
 		reader := bufio.NewReader(resp.Body)
 		for {
 			line, err := reader.ReadString('\n')
 			if err != nil {
+				if ctx.Err() == nil {
+					reportFailure(fmt.Errorf("peer directory stream ended: %v", err))
+				}
 				break
 			}
 			line = strings.TrimSpace(line)
@@ -424,6 +549,7 @@ func listenPeerEndpoint(ctx context.Context, hash, peerRole string) {
 				}
 				var event map[string]interface{}
 				if err := json.Unmarshal([]byte(data), &event); err != nil {
+					log.Printf("[vpnengine] Ignoring malformed peer directory event: %v", err)
 					continue
 				}
 
@@ -444,6 +570,9 @@ func listenPeerEndpoint(ctx context.Context, hash, peerRole string) {
 					status["peerIp"] = ip
 					status["peerPort"] = int(port)
 					status["peerPublicKey"] = pubKey
+					status["peerEndpointReady"] = true
+					status["stage"] = "peer_endpoint_received"
+					status["lastError"] = ""
 					mu.Unlock()
 					if oldIP != ip || oldPort != int(port) || oldKey != pubKey {
 						log.Printf("[vpnengine] Peer endpoint changed: %s:%d", ip, int(port))
@@ -478,16 +607,28 @@ func requestStunBinding() {
 	mu.Lock()
 	bind, addr := stunBind, stunAddr
 	mu.Unlock()
-	if bind == nil || addr == nil {
+	if bind == nil {
+		return
+	}
+	if addr == nil {
+		updateStatus(map[string]interface{}{"stunState": "server_unavailable"})
 		return
 	}
 	req := make([]byte, 20)
 	binary.BigEndian.PutUint16(req[0:2], 0x0001)
 	binary.BigEndian.PutUint32(req[4:8], 0x2112A442)
 	txid := make([]byte, 12)
-	rand.Read(txid)
+	if _, err := rand.Read(txid); err != nil {
+		recordError("stun_random", err, "")
+		return
+	}
 	copy(req[8:20], txid)
-	_ = bind.SendStunPacket(req, addr)
+	if err := bind.SendStunPacket(req, addr); err != nil {
+		updateStatus(map[string]interface{}{"stunState": "send_failed"})
+		recordError("stun_send", err, "")
+		return
+	}
+	updateStatus(map[string]interface{}{"stunState": "request_sent"})
 }
 
 func parseStunResponse(resp []byte) (string, int, error) {
@@ -518,8 +659,11 @@ func updateLocalEndpoint(ctx context.Context, hash, role, ip string, port int, p
 	previousIP, _ := status["publicIp"].(string)
 	previousPort, _ := status["publicPort"].(int)
 	status["publicIp"], status["publicPort"] = ip, port
+	status["stunState"] = "mapped"
 	mu.Unlock()
 	if previousIP != ip || previousPort != port {
+		log.Printf("[vpnengine] STUN mapped public endpoint %s:%d", ip, port)
+		updateStatus(map[string]interface{}{"localEndpointState": "publishing"})
 		go func() {
 			writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
@@ -578,6 +722,20 @@ func updateStatus(m map[string]interface{}) {
 	}
 }
 
+func safeErrorMessage(err error, redactedValue string) string {
+	message := err.Error()
+	if redactedValue != "" {
+		message = strings.ReplaceAll(message, redactedValue, "[redacted]")
+	}
+	return message
+}
+
+func recordError(stage string, err error, pairingHash string) {
+	message := safeErrorMessage(err, pairingHash)
+	updateStatus(map[string]interface{}{"lastError": message, "lastErrorStage": stage})
+	log.Printf("[vpnengine] %s: %s", stage, message)
+}
+
 func statusJSON() string {
 	mu.Lock()
 	defer mu.Unlock()
@@ -623,7 +781,7 @@ func StopEngine() C.int {
 	}
 
 	mu.Lock()
-	status = map[string]interface{}{"state": "DISCONNECTED"}
+	status = map[string]interface{}{"state": "DISCONNECTED", "stage": "stopped"}
 	mu.Unlock()
 	return 0
 }

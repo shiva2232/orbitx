@@ -103,6 +103,28 @@ scan_wifi() {
     send_wifi_broadcast "$WIFI_RESULTS_ACTION"
 }
 
+show_vpn_status() {
+    response="$(am broadcast -n "$APP_ID/.VpnControlReceiver" -a "${VPN_ACTION}_STATUS" 2>&1)" ||
+        fail "$response"
+    echo "$response"
+    case "$response" in
+        *'data="ERROR:'*) fail "$response" ;;
+    esac
+    case "$response" in
+        *'"state":"CONNECTED"'*) echo "Peer connection: CONNECTED (recent WireGuard handshake)" ;;
+        *'"state":"CONNECTING"'*) echo "Peer connection: NOT CONNECTED (no recent handshake)" ;;
+        *'"state":"TUN_READY"'*) echo "VPN interface is ready; engine has not started" ;;
+        *'"state":"DISCONNECTED"'*) echo "VPN engine is disconnected" ;;
+        *) echo "Peer connection: status unavailable or unknown" ;;
+    esac
+    echo "Android Wi-Fi:"
+    dumpsys wifi | grep -E "Wi-Fi is|mWifiInfo SSID|Supplicant status" ||
+        echo "Wi-Fi status unavailable"
+    echo "Routes:"
+    ip route | grep -E '(^default|dev tun|10\.0\.0\.0/24)' ||
+        echo "No default or OrbitX TUN route found"
+}
+
 set_uplink_mode() {
     mode="${1:-}"
     case "$mode" in
@@ -155,10 +177,10 @@ run_vpn() {
             send_vpn_broadcast "_STOP"
             ;;
         status)
-            send_vpn_broadcast "_STATUS"
+            show_vpn_status
             ;;
         logs)
-            logcat -d -s OrbitXHeadlessVpn
+            logcat -d -v time -s OrbitXHeadlessVpn OrbitXHeadlessWifi OrbitXHeadlessBoot OrbitXGo
             ;;
         *)
             fail "usage: vpn <start server|client <pairing-hash> <secret>|stop|status|logs>"

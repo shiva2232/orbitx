@@ -63,14 +63,20 @@ adb shell cat /sdcard/window.xml
 ```
 
 Only approve the OrbitX VPN prompt. After it is approved, boot autostart uses
-the app-private saved configuration. Check status, stop (which also disables
-boot autostart), or view logs with:
+the app-private saved configuration. Check status, stop (which also disables boot autostart), or view logs with:
 
 ```powershell
 adb shell sh /data/local/tmp/orbitx-cli.sh vpn status
 adb shell sh /data/local/tmp/orbitx-cli.sh vpn stop
 adb shell sh /data/local/tmp/orbitx-cli.sh vpn logs
 ```
+
+The status command reports the WireGuard handshake state, Android Wi-Fi state,
+and active routes. `CONNECTED` means a recent peer handshake; `CONNECTING`
+means the VPN service may be running but no recent peer handshake exists. Go
+engine and WireGuard logs are available under the `OrbitXGo` logcat tag. For
+live logs, run `adb logcat -v time -s OrbitXHeadlessVpn OrbitXHeadlessWifi
+OrbitXHeadlessBoot OrbitXGo`.
 
 The optional standalone Go CLI remains available, but it requires root and
 kernel TUN support; the `VpnService` APK is preferred.
