@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 class VpnController {
   static const _platform = MethodChannel('com.home.vpn/permission');
+  static const _logChannel = EventChannel('com.home.vpn/logs');
 
   final StreamController<Map<String, dynamic>> _statusController =
       StreamController.broadcast();
@@ -18,7 +19,16 @@ class VpnController {
     _platform.setMethodCallHandler((call) async {
       if (call.method == 'tunReady') {
         _statusController.add({'event': 'tunReady'});
-        _tunReadyCompleter?.complete(true);
+        if (_tunReadyCompleter != null && !_tunReadyCompleter!.isCompleted) {
+          _tunReadyCompleter!.complete(true);
+        }
+        _tunReadyCompleter = null;
+      } else if (call.method == 'vpnStartFailed') {
+        final args = call.arguments as Map<String, dynamic>?;
+        _statusController.add({'event': 'startFailed', 'code': args?['code']});
+        if (_tunReadyCompleter != null && !_tunReadyCompleter!.isCompleted) {
+          _tunReadyCompleter!.complete(false);
+        }
         _tunReadyCompleter = null;
       } else if (call.method == 'connectionEstablished') {
         final args = call.arguments as Map<String, dynamic>?;
@@ -27,6 +37,8 @@ class VpnController {
           'peerIp': args?['peerIp'],
           'peerPort': args?['peerPort'],
         });
+      } else if (call.method == 'connectionLost') {
+        _statusController.add({'event': 'connectionLost'});
       }
     });
     _loadAllowedApps();
@@ -115,11 +127,16 @@ class VpnController {
     }
   }
 
-  Future<void> stopService() async {
-    await _platform.invokeMethod('stopService');
-    stopEngine();
-    _tunReadyCompleter?.complete(false);
+  Future<bool> stopService() async {
+    final stopped = await _platform.invokeMethod<bool>('stopService') ?? false;
+    if (stopped) {
+      _statusController.add({'event': 'stopped'});
+    }
+    if (_tunReadyCompleter != null && !_tunReadyCompleter!.isCompleted) {
+      _tunReadyCompleter!.complete(false);
+    }
     _tunReadyCompleter = null;
+    return stopped;
   }
 
   // FFI wrappers
@@ -130,6 +147,9 @@ class VpnController {
   int stopEngine() => ffi.stopEngine();
 
   Stream<Map<String, dynamic>> get events => _statusController.stream;
+
+  Stream<String> get logs =>
+      _logChannel.receiveBroadcastStream().map((event) => event.toString());
 
   bool isAllowed(String packageName) => _allowed.contains(packageName);
 }

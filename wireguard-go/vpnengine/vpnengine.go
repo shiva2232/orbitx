@@ -2,7 +2,6 @@
 
 package vpnengine
 
-
 import (
 	"context"
 	"fmt"
@@ -57,7 +56,7 @@ func Init(dbURL string, uuid string, deviceName string, isHost bool, filesDir st
 	}
 
 	keysPath := filepath.Join(filesDir, "orbitx_keys.json")
-	ku := utils.NewKeyUtils(dbClient, isHost, deviceName, uuid, keysPath)
+	ku := utils.NewKeyUtils(dbClient, dbURL, isHost, deviceName, uuid, keysPath)
 	err = ku.Init()
 	if err != nil {
 		return fmt.Sprintf("failed to init key utils: %v", err)

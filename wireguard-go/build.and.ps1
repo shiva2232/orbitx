@@ -14,7 +14,14 @@ function Build-Arch($goarch, $target, $folder) {
     $env:GO111MODULE = "on"
     $env:CC = "$BASE_TOOLCHAIN\$target$API-clang.cmd"
 
+    if (Test-Path -LiteralPath ".\libvpnengine.so") {
+        Remove-Item -LiteralPath ".\libvpnengine.so" -Force
+    }
+
     go build -v -buildmode=c-shared -o libvpnengine.so .
+    if ($LASTEXITCODE -ne 0) {
+        throw "Go build failed for $folder (exit code $LASTEXITCODE)"
+    }
 
     $dest = "../android/app/src/main/jniLibs/$folder"
 

@@ -127,9 +127,27 @@ class HomeVpnService : VpnService() {
             
             try {
                 // Initialize JNI references and submit FD
-                VpnBridge.submitTunFd(fd)
+                val submitResult = VpnBridge.submitTunFd(fd)
+                if (submitResult != 0) {
+                    Log.e(TAG, "Failed to submit TUN FD (code $submitResult)")
+                    closeRawFd(fd)
+                    cleanupNativeOnly()
+                    sendStartFailed(submitResult)
+                    stopSelf()
+                    return
+                }
                 // Start the engine
-                VpnBridge.startEngine(uuid, normalizedRole, secret)
+                val engineResult = VpnBridge.startEngine(uuid, normalizedRole, secret)
+                if (engineResult != 0) {
+                    Log.e(TAG, "Native VPN engine failed to start (code $engineResult)")
+                    if (engineResult >= -3 && engineResult <= -1) {
+                        closeRawFd(fd)
+                    }
+                    cleanupNativeOnly()
+                    sendStartFailed(engineResult)
+                    stopSelf()
+                    return
+                }
                 
                 sendBroadcast(Intent("com.shiva2232.orbitx.TUN_READY").setPackage(packageName))
                 observeEngineStatus(uuid, normalizedRole, secret)
@@ -149,14 +167,24 @@ class HomeVpnService : VpnService() {
         }
     }
 
+    private fun sendStartFailed(code: Int) {
+        sendBroadcast(
+            Intent("com.shiva2232.orbitx.VPN_START_FAILED")
+                .setPackage(packageName)
+                .putExtra("code", code)
+        )
+    }
+
     private fun observeEngineStatus(uuid: String, role: String, secret: String) {
         statusJob?.cancel()
         statusJob = serviceScope.launch {
             var lastEndpoint = ""
+            var wasConnected = false
             while (isActive && activeTunFd != -1) {
                 try {
-                    val status = VpnBridge.getStatusJSON().orEmpty()
-                    if (!restartInProgress && status.contains("\"restartRequested\":true")) {
+                    val status = org.json.JSONObject(VpnBridge.getStatusJSON().orEmpty())
+                    val state = status.optString("state")
+                    if (!restartInProgress && status.optBoolean("restartRequested")) {
                         restartInProgress = true
                         Log.w(TAG, "Native VPN requested restart after an unknown UDP packet")
                         serviceScope.launch {
@@ -167,19 +195,27 @@ class HomeVpnService : VpnService() {
                         }
                         return@launch
                     }
-                    if (status.contains("\"state\":\"CONNECTED\"")) {
-                        val endpoint = status.substringAfter("\"peerIp\":\"").substringBefore('"') + ":" +
-                            status.substringAfter("\"peerPort\":").takeWhile { it.isDigit() }
+                    if (state == "CONNECTED") {
+                        val peerIp = status.optString("peerIp")
+                        val peerPort = status.optInt("peerPort")
+                        val endpoint = "$peerIp:$peerPort"
                         if (endpoint != ":" && endpoint != lastEndpoint) {
                             lastEndpoint = endpoint
-                            val parts = endpoint.split(":")
                             sendBroadcast(Intent("com.shiva2232.orbitx.CONNECTION_ESTABLISHED")
                                 .setPackage(packageName)
-                                .putExtra("peerIp", parts.first())
-                                .putExtra("peerPort", parts.last().toIntOrNull() ?: 0))
+                                .putExtra("peerIp", peerIp)
+                                .putExtra("peerPort", peerPort))
                         }
+                        wasConnected = true
+                    } else if (wasConnected) {
+                        wasConnected = false
+                        lastEndpoint = ""
+                        sendBroadcast(Intent("com.shiva2232.orbitx.CONNECTION_LOST")
+                            .setPackage(packageName))
                     }
-                } catch (e: Throwable) {}
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Failed to read native VPN status", e)
+                }
                 delay(1000)
             }
         }

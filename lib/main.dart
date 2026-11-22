@@ -18,6 +18,7 @@ import 'package:orbitx/models/proxies_model.dart';
 import 'package:orbitx/screens/lock_screen.dart';
 import 'package:orbitx/screens/power_present_screen.dart';
 import 'package:orbitx/screens/settings_screen.dart';
+import 'package:orbitx/screens/webview.page.dart';
 // import 'package:orbitx/screens/apps_screen.dart';
 
 // import 'package:orbitx/screens/map_screen.dart';
@@ -26,6 +27,7 @@ import 'package:orbitx/screens/settings_screen.dart';
 // import 'package:orbitx/screens/utils_screen.dart';
 // import 'package:orbitx/screens/weather_screen.dart';
 import 'package:orbitx/services/action_service.dart';
+import 'package:orbitx/services/device_lock_service.dart';
 import 'package:orbitx/services/frp_service.dart';
 import 'package:orbitx/services/socket_service.dart';
 import 'package:orbitx/utils/tcp_utils.dart';
@@ -78,10 +80,17 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
   List<AppInfo> apps = [];
   StreamSubscription<Uint8List>? _subs;
   StreamSubscription<Map<String, dynamic>>? _vpnStatusSub;
+  StreamSubscription<Map<String, dynamic>>? _deviceLockSub;
+  StreamSubscription<String>? _vpnLogSub;
+  final PageController _vpnDetailsPageController = PageController();
+  final ScrollController _vpnLogScrollController = ScrollController();
+  final List<String> _vpnLogs = [];
+  static const int _maxVpnLogLines = 600;
   String? tunnelPeerIp;
   int? tunnelPeerPort;
   bool tunnelConnected = false;
   bool vpnEnabled = false;
+  bool vpnTransitioning = false;
   double width = 0.0;
   final PageController pageController = PageController(initialPage: 0);
   double steps = 0;
@@ -95,6 +104,7 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
   final List<InputItem> _items = [];
   bool isFrpc = false;
   String? _uuid;
+  double _progress = 0.0;
 
   String get currentRole => isMaster ? 'master' : 'slave';
 
@@ -146,131 +156,57 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                           itemCount: filtered.length,
                           itemBuilder: (context, index) {
                             final app = filtered[index];
-                            return Dismissible(
-                              // 2. Assign a unique key matching the data object (Crucial for ListView performance)
-                              key: Key(app.packageName),
-
-                              // 3. Set the swipe direction
-                              direction: DismissDirection.horizontal,
-
-                              // Visual background when swiping right (e.g., Save/Archive)
-                              background: Container(
-                                color: Colors.green,
-                                alignment: Alignment.centerLeft,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 20.0,
-                                ),
-                                child: const Icon(
-                                  Icons.archive,
-                                  color: Colors.white,
-                                ),
+                            return Material(
+                              color: Color.from(
+                                alpha: 0.5,
+                                red: 0.1,
+                                green: 0.1,
+                                blue: 0.1,
                               ),
-
-                              // Visual background when swiping left (e.g., Delete)
-                              secondaryBackground: Container(
-                                color: Color.from(
-                                  alpha: 0.5,
-                                  red: 0.1,
-                                  green: 0.1,
-                                  blue: 0.1,
-                                ),
-                                alignment: Alignment.centerRight,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 20.0,
-                                ),
-                                child: const Icon(
-                                  Icons.swipe_right_alt_rounded,
-                                  color: Colors.white,
-                                ),
-                              ),
-
-                              // 4. Handle confirmation logic (Optional: e.g., show an alert before deleting)
-                              confirmDismiss: (direction) async {
-                                if (direction == DismissDirection.endToStart) {
-                                  // Return true to allow dismissal, false to cancel
-                                  pageController.animateToPage(
-                                    1,
-                                    duration: Duration(milliseconds: 200),
-                                    curve: Curves.easeInOut,
-                                  );
-                                  return false;
-                                }
-                                // Allow swipe right unconditionally
-                                // addOrRemoveVpn(app.packageName).then((val) {
-                                //   ScaffoldMessenger.of(context).showSnackBar(
-                                //     SnackBar(
-                                //       content: Text(
-                                //         val['result'] == true
-                                //             ? '${val['isAdd'] == true ? 'Added' : 'Removed'} to VPN'
-                                //             : 'Failed',
-                                //       ),
-                                //     ),
-                                //   );
-                                // });
-                                return false;
-                              },
-
-                              // 5. Handle state changes when a swipe finishes
-                              onDismissed: (direction) {
-                                if (direction == DismissDirection.startToEnd) {
-                                  // Handle swipe right action (e.g., archive)
-                                } else if (direction ==
-                                    DismissDirection.endToStart) {}
-                              },
-
-                              // The actual item content
-                              child: Material(
-                                color: Color.from(
-                                  alpha: 0.5,
-                                  red: 0.1,
-                                  green: 0.1,
-                                  blue: 0.1,
-                                ),
-                                child: ListTile(
-                                  onTap: () {
-                                    InstalledApps.startApp(app.packageName);
-                                  },
-                                  onLongPress: () {
-                                    showDialog(
-                                      context: context,
-                                      builder: (context) => AlertDialog(
-                                        title: Text(app.name),
-                                        content: Text(
-                                          'Package: ${app.packageName}',
-                                        ),
-                                        actions: [
-                                          TextButton(
-                                            onPressed: () =>
-                                                Navigator.pop(context),
-                                            child: const Text('Close'),
-                                          ),
-                                          TextButton(
-                                            onPressed: () {
-                                              InstalledApps.uninstallApp(
-                                                app.packageName,
-                                              );
-                                              Navigator.pop(context);
-                                            },
-                                            child: const Text('Uninstall'),
-                                          ),
-                                        ],
+                              child: ListTile(
+                                onTap: () {
+                                  InstalledApps.startApp(app.packageName);
+                                },
+                                onLongPress: () {
+                                  showDialog(
+                                    context: context,
+                                    builder: (context) => AlertDialog(
+                                      title: Text(app.name),
+                                      content: Text(
+                                        'Package: ${app.packageName}',
                                       ),
-                                    );
-                                  },
-                                  leading: Image.memory(
-                                    app.icon!,
-                                    fit: BoxFit.contain,
-                                    width: 32,
-                                    height: 32,
-                                  ),
-                                  subtitle: Text(app.packageName),
-                                  title: Text(app.name),
-                                  trailing: Text(app.versionName),
-                                  tileColor: Color.fromARGB(122, 167, 167, 167),
-                                  hoverColor: Color.fromARGB(134, 35, 53, 88),
-                                  titleAlignment: ListTileTitleAlignment.center,
-                                  style: ListTileStyle.list,
+                                      actions: [
+                                        TextButton(
+                                          onPressed: () =>
+                                              Navigator.pop(context),
+                                          child: const Text('Close'),
+                                        ),
+                                        TextButton(
+                                          onPressed: () {
+                                            InstalledApps.uninstallApp(
+                                              app.packageName,
+                                            );
+                                            Navigator.pop(context);
+                                          },
+                                          child: const Text('Uninstall'),
+                                        ),
+                                      ],
+                                    ),
+                                  );
+                                },
+                                leading: Image.memory(
+                                  app.icon!,
+                                  fit: BoxFit.contain,
+                                  width: 32,
+                                  height: 32,
                                 ),
+                                subtitle: Text(app.packageName),
+                                title: Text(app.name),
+                                trailing: Text(app.versionName),
+                                tileColor: Color.fromARGB(122, 167, 167, 167),
+                                hoverColor: Color.fromARGB(134, 35, 53, 88),
+                                titleAlignment: ListTileTitleAlignment.center,
+                                style: ListTileStyle.list,
                               ),
                             );
                           },
@@ -279,6 +215,7 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                     ],
                   ),
                 ),
+                WebView(),
                 // Container(color: Colors.black, child: ScriptPage()),
                 // WeatherScreen(),
                 // Container(
@@ -302,7 +239,10 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                     borderRadius: BorderRadius.circular(20),
                     // backgroundBlendMode: BlendMode.difference,
                   ),
-                  child: ListView(
+                  child: PageView(
+                    controller: _vpnDetailsPageController,
+                    children: [
+                      ListView(
                     children: [
                       Padding(
                         padding: const EdgeInsets.only(bottom: 20),
@@ -320,6 +260,18 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                                 ),
                               ),
                             ),
+                                IconButton(
+                                  tooltip: 'VPN logs',
+                                  onPressed: () =>
+                                      _vpnDetailsPageController.animateToPage(
+                                        1,
+                                        duration: const Duration(
+                                          milliseconds: 200,
+                                        ),
+                                        curve: Curves.easeInOut,
+                                      ),
+                                  icon: const Icon(Icons.article_outlined),
+                                ),
                             IconButton(
                               onPressed: () {
                                 Navigator.of(context).push(
@@ -339,7 +291,8 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                         children: [
                           Container(
                             width:
-                                MediaQuery.of(context).size.shortestSide * 0.9,
+                                    MediaQuery.of(context).size.shortestSide *
+                                    0.9,
                             decoration: BoxDecoration(
                               color: Colors.white,
                               borderRadius: BorderRadius.circular(20),
@@ -388,7 +341,7 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                                 ),
                                 Switch(
                                   value: isMaster,
-                                  onChanged: vpnEnabled
+                                      onChanged: vpnEnabled || vpnTransitioning
                                       ? null
                                       : (val) => {
                                           setState(() {
@@ -406,7 +359,8 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                             child: Container(
                               padding: EdgeInsets.fromLTRB(
                                 0,
-                                MediaQuery.of(context).size.shortestSide / 16,
+                                    MediaQuery.of(context).size.shortestSide /
+                                        16,
                                 0,
                                 0,
                               ),
@@ -426,15 +380,24 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                                     Material(
                                       color: Colors.transparent,
                                       child: InkWell(
-                                        onTap: () {
-                                          Permission.notification.isGranted
+                                            onTap: vpnTransitioning
+                                                ? null
+                                                : () {
+                                                    Permission
+                                                        .notification
+                                                        .isGranted
                                               .then((value) {
                                                 if (value) {
-                                                  _setVpnEnabled(!vpnEnabled);
+                                                            _setVpnEnabled(
+                                                              !vpnEnabled,
+                                                            );
                                                 } else {
-                                                  Permission.notification
+                                                            Permission
+                                                                .notification
                                                       .request();
-                                                  _setVpnEnabled(!vpnEnabled);
+                                                            _setVpnEnabled(
+                                                              !vpnEnabled,
+                                                            );
                                                 }
                                               });
                                         },
@@ -445,7 +408,8 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                                               1.5,
                                         ),
                                         child: Ink(
-                                          padding: const EdgeInsets.symmetric(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
                                             horizontal: 10,
                                             vertical: 10,
                                           ),
@@ -487,7 +451,8 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                                               ],
                                             ),
                                             child: Icon(
-                                              Icons.power_settings_new_sharp,
+                                                  Icons
+                                                      .power_settings_new_sharp,
                                               color: vpnEnabled
                                                   ? Colors.green
                                                   : Colors.blue,
@@ -504,10 +469,14 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                                     Padding(
                                       padding: const EdgeInsets.all(8.0),
                                       child: Text(
-                                        tunnelConnected
+                                            vpnTransitioning
+                                                ? (vpnEnabled
+                                                      ? 'Stopping VPN...'
+                                                      : 'Starting VPN...')
+                                                : tunnelConnected
                                             ? 'Connected: ${tunnelPeerIp ?? 'unknown'}:${tunnelPeerPort ?? 0}'
                                             : (vpnEnabled
-                                                  ? 'Waiting for tunnel...'
+                                                      ? 'VPN is on; waiting for peer...'
                                                   : 'Tap switch to enable VPN'),
                                         style: TextStyle(
                                           backgroundColor: Colors.white
@@ -526,7 +495,11 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                                       child: Row(
                                         mainAxisAlignment:
                                             MainAxisAlignment.spaceEvenly,
-                                        spacing: MediaQuery.of(context).size.shortestSide*0.01,
+                                            spacing:
+                                                MediaQuery.of(
+                                                  context,
+                                                ).size.shortestSide *
+                                                0.01,
                                         children: [
                                           Card(
                                             color: Colors.white,
@@ -538,14 +511,17 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                                                   ).size.shortestSide /
                                                   3,
                                               child: Padding(
-                                                padding: EdgeInsets.all(8.0),
+                                                    padding: EdgeInsets.all(
+                                                      8.0,
+                                                    ),
                                                 child: Column(
                                                   children: [
                                                     Text(
                                                       "Virtual IP",
                                                       style: TextStyle(
                                                         fontSize: 16,
-                                                        color: Color.fromARGB(
+                                                            color:
+                                                                Color.fromARGB(
                                                           255,
                                                           67,
                                                           70,
@@ -579,14 +555,17 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                                                   ).size.shortestSide /
                                                   3,
                                               child: Padding(
-                                                padding: EdgeInsets.all(8.0),
+                                                    padding: EdgeInsets.all(
+                                                      8.0,
+                                                    ),
                                                 child: Column(
                                                   children: [
                                                     Text(
                                                       "Peer IP",
                                                       style: TextStyle(
                                                         fontSize: 16,
-                                                        color: Color.fromARGB(
+                                                            color:
+                                                                Color.fromARGB(
                                                           255,
                                                           67,
                                                           70,
@@ -625,7 +604,8 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                           alignment: AlignmentGeometry.center,
                           child: Container(
                             width:
-                                MediaQuery.of(context).size.shortestSide * 0.9,
+                                    MediaQuery.of(context).size.shortestSide *
+                                    0.9,
                             decoration: BoxDecoration(
                               color: Colors.white,
                               borderRadius: BorderRadius.circular(20),
@@ -639,12 +619,15 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                               horizontal: 16.0,
                             ),
                             child: Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                  mainAxisAlignment:
+                                      MainAxisAlignment.spaceBetween,
                               crossAxisAlignment: CrossAxisAlignment.center,
                               children: [
                                 Text(
                                   'Allow local network(via frps)',
-                                  style: TextStyle(color: Color(0xFF737686)),
+                                      style: TextStyle(
+                                        color: Color(0xFF737686),
+                                      ),
                                 ),
                                 Switch(
                                   value: isFrps,
@@ -654,7 +637,8 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                                           if (val) {
                                             debugPrint(
                                               FrpsConfig(
-                                                authToken: "HRyz5HYfW9B7d6Z3",
+                                                    authToken:
+                                                        "HRyz5HYfW9B7d6Z3",
                                                 bindAddr:
                                                     '0.0.0.0', // connect any network device.
                                                 bindPort: 7000,
@@ -662,7 +646,8 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                                             );
                                             await FrpService.startFrps(
                                               FrpsConfig(
-                                                authToken: "HRyz5HYfW9B7d6Z3",
+                                                    authToken:
+                                                        "HRyz5HYfW9B7d6Z3",
                                                 bindAddr:
                                                     '0.0.0.0', // connect any network device.
                                                 bindPort: 7000,
@@ -674,8 +659,14 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                                             setState(() {
                                               isFrpc = false;
                                               _items.clear();
-                                              locProxyResponse=ProxyResponse(proxies: []);
-                                              remProxyResponse=ProxyResponse(proxies: []);
+                                                  locProxyResponse =
+                                                      ProxyResponse(
+                                                        proxies: [],
+                                                      );
+                                                  remProxyResponse =
+                                                      ProxyResponse(
+                                                        proxies: [],
+                                                      );
                                             });
                                           }
                                           setState(() {
@@ -693,11 +684,13 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                           alignment: AlignmentGeometry.center,
                           child: Container(
                             width:
-                                MediaQuery.of(context).size.shortestSide * 0.9,
+                                    MediaQuery.of(context).size.shortestSide *
+                                    0.9,
                             padding: EdgeInsets.all(8.0),
                             child: Row(
                               crossAxisAlignment: CrossAxisAlignment.center,
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                  mainAxisAlignment:
+                                      MainAxisAlignment.spaceBetween,
                               children: [
                                 Text('Add Proxy'),
                                 IconButton(
@@ -708,12 +701,18 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                                           showModalBottomSheet(
                                             context: context,
                                             isScrollControlled: true,
-                                            backgroundColor: Colors.transparent,
+                                                backgroundColor:
+                                                    Colors.transparent,
                                             builder: (ctx) => _AddItemBottomSheet(
-                                              onItemAdded: (name, address, port, proxyType) async {
-                                                final la = address.split(
-                                                  ':',
-                                                )[0];
+                                                  onItemAdded:
+                                                      (
+                                                        name,
+                                                        address,
+                                                        port,
+                                                        proxyType,
+                                                      ) async {
+                                                        final la = address
+                                                            .split(':')[0];
                                                 final lp = int.parse(
                                                   address.split(':')[1],
                                                 );
@@ -722,7 +721,8 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                                                 await FrpService.stopFrpc();
 
                                                 final frpcConfig = FrpcConfig(
-                                                  authToken: "HRyz5HYfW9B7d6Z3",
+                                                          authToken:
+                                                              "HRyz5HYfW9B7d6Z3",
                                                   serverAddr: isMaster
                                                       ? '10.0.0.1'
                                                       : '10.0.0.2',
@@ -731,7 +731,8 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                                                     ..._items.map((e) {
                                                       if (e.address ==
                                                               address &&
-                                                          e.port == port) {
+                                                                  e.port ==
+                                                                      port) {
                                                         ScaffoldMessenger.of(
                                                           context,
                                                         ).showSnackBar(
@@ -743,17 +744,25 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                                                         );
                                                         return null;
                                                       }
-                                                      final la = e.address
-                                                          .split(':')[0];
-                                                      final lp = int.parse(
-                                                        e.address.split(':')[1],
+                                                              final la = e
+                                                                  .address
+                                                                  .split(
+                                                                    ':',
+                                                                  )[0];
+                                                              final lp =
+                                                                  int.parse(
+                                                                    e.address
+                                                                        .split(
+                                                                          ':',
+                                                                        )[1],
                                                       );
                                                       return FrpProxyConfig(
                                                         name: e.name,
                                                         type: e.type,
                                                         localIp: la,
                                                         localPort: lp,
-                                                        remotePort: e.port,
+                                                                remotePort:
+                                                                    e.port,
                                                       );
                                                     }).whereType<FrpProxyConfig>(),
                                                     FrpProxyConfig(
@@ -776,13 +785,6 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                                                     "Started frpc: $result",
                                                   );
 
-                                                  final localResponse =
-                                                      await getTcpProxies(
-                                                        isMaster
-                                                            ? '10.0.0.1'
-                                                            : '10.0.0.2',
-                                                      );
-
                                                   if (mounted) {
                                                     setState(() {
                                                       isFrpc = true;
@@ -790,18 +792,21 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                                                         0,
                                                         InputItem(
                                                           name: name,
-                                                          address: address,
+                                                                  address:
+                                                                      address,
                                                           port: port,
-                                                          type: proxyType,
+                                                                  type:
+                                                                      proxyType,
                                                         ),
                                                       );
-                                                      locProxyResponse =
-                                                          localResponse;
                                                     });
                                                   }
+                                                  await _refreshProxyList(
+                                                    remote: false,
+                                                  );
                                                 } catch (e) {
                                                   debugPrint(
-                                                    "Error starting frpc: $e",
+                                                    "Error starting FRPC: $e",
                                                   );
                                                   if (mounted) {
                                                     ScaffoldMessenger.of(
@@ -827,31 +832,19 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                         Align(
                           child: Container(
                             width:
-                                MediaQuery.of(context).size.shortestSide * 0.9,
+                                    MediaQuery.of(context).size.shortestSide *
+                                    0.9,
                             padding: const EdgeInsets.all(8.0),
                             child: Row(
                               crossAxisAlignment: CrossAxisAlignment.center,
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                  mainAxisAlignment:
+                                      MainAxisAlignment.spaceBetween,
                               children: [
                                 Text('Local network'),
                                 IconButton(
                                   onPressed: !vpnEnabled
                                       ? null
-                                      : () {
-                                          getTcpProxies(
-                                            isMaster ? '10.0.0.1' : '10.0.0.2',
-                                          ).then(
-                                            (localResponse) => {
-                                              if (mounted)
-                                                {
-                                                  setState(() {
-                                                    locProxyResponse =
-                                                        localResponse;
-                                                  }),
-                                                },
-                                            },
-                                          );
-                                        },
+                                      : () => _refreshProxyList(remote: false),
                                   icon: Icon(Icons.refresh),
                                 ),
                               ],
@@ -876,7 +869,9 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                                   "${lpr.name}-${lpr.conf.type}(${lpr.lastCloseTime})",
                                 ),
                                 trailing: Padding(
-                                  padding: const EdgeInsets.only(right: 16.0),
+                                      padding: const EdgeInsets.only(
+                                        right: 16.0,
+                                      ),
                                   child: Text(lpr.curConns.toString()),
                                 ),
                               ),
@@ -889,31 +884,19 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                           alignment: AlignmentGeometry.center,
                           child: Container(
                             width:
-                                MediaQuery.of(context).size.shortestSide * 0.9,
+                                    MediaQuery.of(context).size.shortestSide *
+                                    0.9,
                             padding: const EdgeInsets.all(8.0),
                             child: Row(
                               crossAxisAlignment: CrossAxisAlignment.center,
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                  mainAxisAlignment:
+                                      MainAxisAlignment.spaceBetween,
                               children: [
                                 Text('Remote Network'),
                                 IconButton(
                                   onPressed: !vpnEnabled
                                       ? null
-                                      : () {
-                                          getTcpProxies(
-                                            isMaster ? '10.0.0.2' : '10.0.0.1',
-                                          ).then(
-                                            (remoteResponse) => {
-                                              if (mounted)
-                                                {
-                                                  setState(() {
-                                                    remProxyResponse =
-                                                        remoteResponse;
-                                                  }),
-                                                },
-                                            },
-                                          );
-                                        },
+                                      : () => _refreshProxyList(remote: true),
                                   icon: Icon(Icons.refresh),
                                 ),
                               ],
@@ -938,7 +921,9 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                                   "${lpr.name}-${lpr.conf.type}(${lpr.lastCloseTime})",
                                 ),
                                 trailing: Padding(
-                                  padding: const EdgeInsets.only(right: 16.0),
+                                      padding: const EdgeInsets.only(
+                                        right: 16.0,
+                                      ),
                                   child: Text(lpr.curConns.toString()),
                                 ),
                               ),
@@ -946,6 +931,9 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                           ),
                         ),
                       ],
+                    ],
+                  ),
+                      _buildVpnLogsPage(),
                     ],
                   ),
                 ),
@@ -969,6 +957,127 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
         ),
       ),
     );
+  }
+
+  Widget _buildVpnLogsPage() {
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          children: [
+            Row(
+              children: [
+                IconButton(
+                  tooltip: 'Back to VPN controls',
+                  onPressed: () => _vpnDetailsPageController.animateToPage(
+                    0,
+                    duration: const Duration(milliseconds: 200),
+                    curve: Curves.easeInOut,
+                  ),
+                  icon: const Icon(Icons.arrow_back),
+                ),
+                const Expanded(
+                  child: Text(
+                    'VPN logs',
+                    style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600),
+                  ),
+                ),
+                TextButton.icon(
+                  onPressed: () {
+                    setState(_vpnLogs.clear);
+                  },
+                  icon: const Icon(Icons.delete_outline),
+                  label: const Text('Clear'),
+                ),
+              ],
+            ),
+            const Align(
+              alignment: Alignment.centerLeft,
+              child: Padding(
+                padding: EdgeInsets.only(bottom: 8),
+                child: Text('Live Android process output'),
+              ),
+            ),
+            Expanded(
+              child: Container(
+                decoration: BoxDecoration(
+                  color: const Color(0xFF101418),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                padding: const EdgeInsets.all(10),
+                child: _vpnLogs.isEmpty
+                    ? const Center(
+                        child: Text(
+                          'Waiting for Android logs...',
+                          style: TextStyle(color: Colors.white70),
+                        ),
+                      )
+                    : ListView.builder(
+                        controller: _vpnLogScrollController,
+                        itemCount: _vpnLogs.length,
+                        itemBuilder: (context, index) => Padding(
+                          padding: const EdgeInsets.only(bottom: 4),
+                          child: SelectableText(
+                            _vpnLogs[index],
+                            style: const TextStyle(
+                              color: Color(0xFFE0E6EB),
+                              fontFamily: 'monospace',
+                              fontSize: 11,
+                            ),
+                          ),
+                        ),
+                      ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _appendVpnLog(String line) {
+    if (!mounted) return;
+    setState(() {
+      _vpnLogs.add(line);
+      if (_vpnLogs.length > _maxVpnLogLines) {
+        _vpnLogs.removeRange(0, _vpnLogs.length - _maxVpnLogLines);
+      }
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_vpnLogScrollController.hasClients) {
+        _vpnLogScrollController.jumpTo(
+          _vpnLogScrollController.position.maxScrollExtent,
+        );
+      }
+    });
+  }
+
+  Future<void> _refreshProxyList({required bool remote}) async {
+    final address = remote
+        ? (isMaster ? '10.0.0.2' : '10.0.0.1')
+        : (isMaster ? '10.0.0.1' : '10.0.0.2');
+
+    try {
+      final response = await getTcpProxies(address);
+      if (!mounted) return;
+      setState(() {
+        if (remote) {
+          remProxyResponse = response;
+        } else {
+          locProxyResponse = response;
+        }
+      });
+    } catch (error) {
+      debugPrint('Failed to refresh ${remote ? 'remote' : 'local'} proxies: $error');
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Failed to refresh ${remote ? 'remote' : 'local'} network: $error',
+          ),
+        ),
+      );
+    }
   }
 
   Future<void> _loadUuid() async {
@@ -1036,12 +1145,68 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
     _vpnStatusSub = controller.events.listen((event) {
       if (event['event'] == 'connected') {
         setState(() {
+          vpnEnabled = true;
           tunnelConnected = true;
           tunnelPeerIp = event['peerIp'] as String?;
           tunnelPeerPort = event['peerPort'] as int?;
         });
+      } else if (event['event'] == 'connectionLost') {
+        setState(() {
+          tunnelConnected = false;
+          tunnelPeerIp = null;
+          tunnelPeerPort = null;
+        });
+      } else if (event['event'] == 'stopped') {
+        setState(() {
+          vpnEnabled = false;
+          vpnTransitioning = false;
+          tunnelConnected = false;
+          tunnelPeerIp = null;
+          tunnelPeerPort = null;
+        });
       }
     });
+    _vpnLogSub = controller.logs.listen(
+      _appendVpnLog,
+      onError: (Object error, StackTrace stackTrace) {
+        _appendVpnLog('Log stream error: $error');
+      },
+    );
+    _deviceLockSub = DeviceLockService.changes.listen(
+      (event) {
+        final type = event['event'];
+        final isLocked = event['isLocked'] == true;
+        final message = switch (type) {
+          'SCREEN_ON' =>
+            isLocked ? 'Wake detected: lock screen' : 'Wake detected: unlocked screen',
+          'UNLOCKED' => 'User unlocked the device',
+          'SCREEN_OFF' => 'Device screen turned off',
+          _ => 'Device state changed: $type',
+        };
+        final line =
+            '$message (locked: $isLocked, interactive: ${event['isInteractive']})';
+        debugPrint(line);
+        if(isLocked && event['isInteractive'] == true) {
+          debugPrint('Device is locked and interactive, navigating to page 2');
+          pageController.animateToPage(
+            2,
+            duration: const Duration(milliseconds: 200),
+            curve: Curves.easeInOutCubicEmphasized,
+          );
+        }else if(!isLocked && event['isInteractive'] == true) {
+          debugPrint('Device is unlocked and interactive, navigating to page 0');
+          pageController.animateToPage(
+            0,
+            duration: const Duration(milliseconds: 200),
+            curve: Curves.easeInOutCubicEmphasized,
+          );
+        }
+        _appendVpnLog(line);
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        debugPrint('Device lock event stream failed: $error');
+      },
+    );
 
     InstalledApps.getInstalledApps(
       excludeNonLaunchableApps: true,
@@ -1060,9 +1225,13 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
   void dispose() {
     service.destroy();
     _vpnStatusSub?.cancel();
+    _deviceLockSub?.cancel();
+    _vpnLogSub?.cancel();
     _subs?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     pageController.dispose();
+    _vpnDetailsPageController.dispose();
+    _vpnLogScrollController.dispose();
     scrollController.dispose();
     super.dispose();
   }
@@ -1088,41 +1257,99 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
     // await Clipboard.setData(ClipboardData(text: pairingHash));
     // return pairingHash;
     final sharedPreferences = await SharedPreferences.getInstance();
-    return sharedPreferences.getString('uuid')??'af9aa286-d101-47b8-b799-2fa16d660e83';
+    return sharedPreferences.getString('uuid') ??
+        'af9aa286-d101-47b8-b799-2fa16d660e83';
   }
 
   Future<void> _setVpnEnabled(bool enabled) async {
+    if (vpnTransitioning) return;
     setState(() {
-      vpnEnabled = enabled;
+      vpnTransitioning = true;
     });
 
     if (!enabled) {
-      await controller.stopService();
+      try {
+        final stopped = await controller.stopService();
+        if (!mounted) return;
+        if (!stopped) {
       setState(() {
+            vpnTransitioning = false;
+          });
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('VPN stop was not confirmed')),
+          );
+          return;
+        }
+        setState(() {
+          vpnEnabled = false;
+          vpnTransitioning = false;
+          isFrpc = false;
         tunnelConnected = false;
         tunnelPeerIp = null;
         tunnelPeerPort = null;
       });
+        try {
+          await FrpService.stopFrpc();
+          if (!mounted) return;
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(const SnackBar(content: Text('VPN stopped')));
+        } catch (error) {
+          if (!mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('VPN stopped, but FRP stop failed: $error')),
+          );
+        }
+      } catch (error) {
+        if (!mounted) return;
+        setState(() {
+          vpnTransitioning = false;
+        });
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Failed to stop VPN: $error')));
+      }
       return;
     }
 
+    try {
     final pairingHash = await _ensurePairingHash();
-    final ok = await controller.requestPermissionAndStart(
+      final started = await controller.requestPermissionAndStart(
       pairingHash,
       currentRole,
       'orbitx_p2p_default_secret',
     );
-    if (!ok) {
-      debugPrint("ok is $ok");
+      if (!mounted) return;
       setState(() {
-        vpnEnabled = false;
+        vpnEnabled = started;
+        vpnTransitioning = false;
+        if (!started) {
+          tunnelConnected = false;
+          tunnelPeerIp = null;
+          tunnelPeerPort = null;
+        }
       });
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('VPN permission denied or failed to start'),
+        SnackBar(
+          content: Text(
+            started
+                ? 'VPN started; waiting for peer handshake'
+                : 'VPN permission denied or failed to start',
+          ),
         ),
       );
-      return;
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        vpnEnabled = false;
+        vpnTransitioning = false;
+        tunnelConnected = false;
+        tunnelPeerIp = null;
+        tunnelPeerPort = null;
+      });
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Failed to start VPN: $error')));
     }
   }
 

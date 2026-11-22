@@ -1,0 +1,8 @@
+# Copy this file to orbitx.local.config.sh and fill it in locally.
+# Do not commit the local file; it contains Wi-Fi credentials.
+export ORBITX_WIFI_SSID=''
+export ORBITX_WIFI_PASSWORD=''
+export ORBITX_WIFI_SECURITY='wpa2'
+export ORBITX_WIFI_HIDDEN='false'
+export ORBITX_UPLINK_MODE='auto'
+export ORBITX_ROLE='server'

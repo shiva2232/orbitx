@@ -3,28 +3,38 @@ import 'dart:io';
 
 import 'package:orbitx/models/proxies_model.dart';
 
-Future<ProxyResponse> getTcpProxies(String addr) async {
+Future<ProxyResponse> getTcpProxies(String addr, {int port = 7500}) async {
+  final uri = Uri(
+    scheme: 'http',
+    host: addr,
+    port: port,
+    path: '/api/proxy/tcp',
+  );
+  final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+
   try {
-    final socket = await Socket.connect(addr, 7500);
-
     final auth = base64.encode(utf8.encode("admin:password"));
+    final request = await client.getUrl(uri);
+    request.persistentConnection = false;
+    request.headers.set(HttpHeaders.authorizationHeader, 'Basic $auth');
+    final response = await request.close().timeout(const Duration(seconds: 5));
+    final body = await utf8.decoder
+        .bind(response)
+        .join()
+        .timeout(const Duration(seconds: 5));
+    if (response.statusCode != HttpStatus.ok) {
+      throw HttpException(
+        'FRPS API returned HTTP ${response.statusCode}: $body',
+        uri: uri,
+      );
+    }
 
-    socket.write(
-      "GET /api/proxy/tcp HTTP/1.1\r\n"
-      "Host: 10.0.0.2\r\n"
-      "Authorization: Basic $auth\r\n"
-      "Connection: close\r\n"
-      "\r\n",
-    );
-
-    final response = await utf8.decoder.bind(socket).join();
-
-    socket.destroy();
-
-    final body = response.split("\r\n\r\n").last;
-
-    return ProxyResponse.fromJson(jsonDecode(body));
-  } catch (err) {
-    return ProxyResponse(proxies: List.empty());
+    final decoded = jsonDecode(body);
+    if (decoded is! Map<String, dynamic>) {
+      throw const FormatException('FRPS API response was not a JSON object');
+    }
+    return ProxyResponse.fromJson(decoded);
+  } finally {
+    client.close(force: true);
   }
 }

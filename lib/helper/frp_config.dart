@@ -59,6 +59,7 @@ class FrpcConfig {
     final buffer = StringBuffer();
     buffer.writeln('serverAddr = "$serverAddr"');
     buffer.writeln('serverPort = $serverPort');
+    buffer.writeln('loginFailExit = false');
     if (authToken != null && authToken!.isNotEmpty) {
       buffer.writeln('\n[auth]');
       buffer.writeln('method = "token"');
@@ -109,8 +110,8 @@ class FrpsConfig {
   const FrpsConfig({
     this.bindPort = 7000,
     this.bindAddr = "0.0.0.0",
-    this.vhostHttpPort,
-    this.vhostHttpsPort,
+    this.vhostHttpPort = 8080,
+    this.vhostHttpsPort = 8443,
     this.authToken,
     this.webServer,
   });

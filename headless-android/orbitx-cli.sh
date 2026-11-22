@@ -1,0 +1,186 @@
+#!/system/bin/sh
+
+APP_ID="com.shiva2232.orbitx.headless"
+WIFI_ACTION="com.shiva2232.orbitx.headless.CONFIGURE_WIFI"
+WIFI_SCAN_ACTION="com.shiva2232.orbitx.headless.SCAN_WIFI"
+WIFI_RESULTS_ACTION="com.shiva2232.orbitx.headless.GET_WIFI_SCAN_RESULTS"
+VPN_ACTION="com.shiva2232.orbitx.headless.VPN"
+CONFIG_FILE="/data/local/tmp/orbitx.config.sh"
+LOCAL_CONFIG_FILE="/data/local/tmp/orbitx.local.config.sh"
+
+if [ -r "$CONFIG_FILE" ]; then
+    . "$CONFIG_FILE"
+fi
+if [ -r "$LOCAL_CONFIG_FILE" ]; then
+    . "$LOCAL_CONFIG_FILE"
+fi
+
+fail() {
+    echo "orbitx-cli: $*" >&2
+    exit 1
+}
+
+if [ ! -x /system/bin/busybox ]; then
+    fail "/system/bin/busybox is required to parse Windows config files"
+fi
+
+strip_trailing_cr() {
+    /system/bin/busybox printf '%s' "$1" | /system/bin/busybox tr -d '\r'
+}
+
+ORBITX_UUID="$(strip_trailing_cr "${ORBITX_UUID:-}")"
+ORBITX_PRESHARED_SECRET="$(strip_trailing_cr "${ORBITX_PRESHARED_SECRET:-}")"
+ORBITX_WIFI_SSID="$(strip_trailing_cr "${ORBITX_WIFI_SSID:-}")"
+ORBITX_WIFI_PASSWORD="$(strip_trailing_cr "${ORBITX_WIFI_PASSWORD:-}")"
+ORBITX_WIFI_SECURITY="$(strip_trailing_cr "${ORBITX_WIFI_SECURITY:-}")"
+ORBITX_WIFI_HIDDEN="$(strip_trailing_cr "${ORBITX_WIFI_HIDDEN:-}")"
+ORBITX_UPLINK_MODE="$(strip_trailing_cr "${ORBITX_UPLINK_MODE:-}")"
+ORBITX_ROLE="$(strip_trailing_cr "${ORBITX_ROLE:-}")"
+
+send_broadcast() {
+    component="$1"
+    shift
+    action="$1"
+    shift
+    response="$(am broadcast -n "$APP_ID/$component" -a "$action" "$@" 2>&1)" || fail "$response"
+    echo "$response"
+    case "$response" in
+        *'data="ERROR:'*) fail "$response" ;;
+    esac
+}
+
+send_vpn_broadcast() {
+    action="$1"
+    shift
+    send_broadcast ".VpnControlReceiver" "$VPN_ACTION$action" "$@"
+}
+
+send_wifi_broadcast() {
+    action="$1"
+    shift
+    send_broadcast ".WifiNetworkReceiver" "$action" "$@"
+}
+
+configure_wifi() {
+    ssid="${1:-}"
+    security="${2:-wpa2}"
+    password="${3:-}"
+    hidden="${4:-false}"
+    [ -n "$ssid" ] || fail "usage: wifi <ssid> <open|wep|wpa2|wpa3|owe> [password] [hidden]"
+
+    if [ -x /system/bin/cmd ] && /system/bin/cmd wifi help 2>&1 | grep -q "connect-network"; then
+        help="$(/system/bin/cmd wifi help 2>&1)"
+        set -- "$ssid" "$security"
+        case "$security" in
+            open|owe) ;;
+            wpa2|wpa3) set -- "$@" "$password" ;;
+            *) fail "Android cmd wifi supports open/owe/wpa2/wpa3" ;;
+        esac
+        if [ "$hidden" = "true" ]; then
+            echo "$help" | grep -q -- '-d' || fail "this firmware's cmd wifi cannot configure hidden networks"
+            set -- "$@" -d
+        fi
+        /system/bin/cmd wifi connect-network "$@"
+        return $?
+    fi
+
+    case "$security" in
+        open|wep|wpa2) ;;
+        *) fail "$security requires a newer Android Wi-Fi shell" ;;
+    esac
+    send_wifi_broadcast "$WIFI_ACTION" \
+        --es ssid "$ssid" \
+        --es security "$security" \
+        --es password "$password" \
+        --ez hidden "$hidden"
+}
+
+scan_wifi() {
+    send_wifi_broadcast "$WIFI_SCAN_ACTION"
+    sleep 5
+    send_wifi_broadcast "$WIFI_SCAN_ACTION"
+    sleep 3
+    send_wifi_broadcast "$WIFI_RESULTS_ACTION"
+}
+
+set_uplink_mode() {
+    mode="${1:-}"
+    case "$mode" in
+        auto)
+            svc wifi enable || fail "could not enable Wi-Fi"
+            svc data enable || fail "could not enable mobile data"
+            ;;
+        wifi-only)
+            svc data disable || fail "could not disable mobile data"
+            svc wifi enable || fail "could not enable Wi-Fi"
+            ;;
+        mobile-only)
+            svc wifi disable || fail "could not disable Wi-Fi"
+            svc data enable || fail "could not enable mobile data"
+            ;;
+        *)
+            fail "usage: uplink <auto|wifi-only|mobile-only>"
+            ;;
+    esac
+}
+
+run_vpn() {
+    operation="${1:-}"
+    if [ "$#" -gt 0 ]; then shift; fi
+
+    case "$operation" in
+        start)
+            mode="${1:-${ORBITX_ROLE:-server}}"
+            uuid="${2:-${ORBITX_UUID:-}}"
+            secret="${3:-${ORBITX_PRESHARED_SECRET:-}}"
+            case "$mode" in server|client) ;; *) fail "VPN mode must be server or client" ;; esac
+            [ -n "$uuid" ] || fail "pairing hash is required"
+            [ -n "$secret" ] || fail "pre-shared secret is required"
+            send_vpn_broadcast "_START" \
+                --es pairingHash "$uuid" \
+                --es role "$mode" \
+                --es presharedSecret "$secret"
+            ;;
+        autostart)
+            [ -n "${ORBITX_WIFI_SSID:-}" ] || fail "ORBITX_WIFI_SSID is missing from $CONFIG_FILE"
+            configure_wifi \
+                "$ORBITX_WIFI_SSID" \
+                "${ORBITX_WIFI_SECURITY:-wpa2}" \
+                "${ORBITX_WIFI_PASSWORD:-}" \
+                "${ORBITX_WIFI_HIDDEN:-false}"
+            set_uplink_mode "${ORBITX_UPLINK_MODE:-auto}"
+            run_vpn start "${ORBITX_ROLE:-server}" "${ORBITX_UUID:-}" "${ORBITX_PRESHARED_SECRET:-}"
+            ;;
+        stop)
+            send_vpn_broadcast "_STOP"
+            ;;
+        status)
+            send_vpn_broadcast "_STATUS"
+            ;;
+        logs)
+            logcat -d -s OrbitXHeadlessVpn
+            ;;
+        *)
+            fail "usage: vpn <start server|client <pairing-hash> <secret>|stop|status|logs>"
+            ;;
+    esac
+}
+
+command="${1:-}"
+if [ "$#" -gt 0 ]; then shift; fi
+case "$command" in
+    wifi) configure_wifi "$@" ;;
+    wifi-scan) scan_wifi ;;
+    uplink) set_uplink_mode "$@" ;;
+    vpn) run_vpn "$@" ;;
+    *)
+        echo "Usage:"
+        echo "  orbitx-cli.sh wifi <ssid> <open|wep|wpa2|wpa3|owe> [password] [hidden]"
+        echo "  orbitx-cli.sh wifi-scan"
+        echo "  orbitx-cli.sh uplink <auto|wifi-only|mobile-only>"
+        echo "  orbitx-cli.sh vpn autostart"
+        echo "  orbitx-cli.sh vpn start [server|client] [pairing-hash] [secret]"
+        echo "  orbitx-cli.sh vpn <stop|status|logs>"
+        exit 2
+        ;;
+esac

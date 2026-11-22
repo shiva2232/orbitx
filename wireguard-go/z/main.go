@@ -36,11 +36,12 @@ type VpnConfig struct {
 
 func GetStun(vpnConfig VpnConfig) {
 	ctx := context.Background()
+	databaseURL := "https://orbitx-os-default-rtdb.asia-southeast1.firebasedatabase.app"
 
 	opt := option.WithoutAuthentication()
 
 	app, err := firebase.NewApp(ctx, &firebase.Config{
-		DatabaseURL: "https://orbitx-os-default-rtdb.asia-southeast1.firebasedatabase.app",
+		DatabaseURL: databaseURL,
 	}, opt)
 	if err != nil {
 		panic(err)
@@ -50,7 +51,7 @@ func GetStun(vpnConfig VpnConfig) {
 		panic(err)
 	}
 
-	KeyUtils := utils.NewKeyUtils(dbClient, vpnConfig.IsHost, vpnConfig.DeviceName, vpnConfig.Uuid, "")
+	KeyUtils := utils.NewKeyUtils(dbClient, databaseURL, vpnConfig.IsHost, vpnConfig.DeviceName, vpnConfig.Uuid, "")
 	KeyUtils.Init()
 	KeyUtils.OnStartVPN = func(str string) {
 		vpnConfig.Callback(str)

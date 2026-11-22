@@ -87,6 +87,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -101,6 +102,7 @@ import (
 
 var (
 	mu           sync.Mutex
+	engineMu     sync.Mutex
 	tunFd        int
 	wgDevice     *device.Device
 	cancelFn     context.CancelFunc
@@ -128,6 +130,9 @@ func init() {
 
 //export SubmitTunFd
 func SubmitTunFd(fd C.int) C.int {
+	engineMu.Lock()
+	defer engineMu.Unlock()
+
 	mu.Lock()
 	defer mu.Unlock()
 	tunFd = int(fd)
@@ -173,6 +178,9 @@ func Java_com_shiva2232_orbitx_VpnBridge_getStatusJSON(env *C.JNIEnv, clazz C.jc
 
 //export StartEngine
 func StartEngine(cpair *C.char, crole *C.char, csecret *C.char) C.int {
+	engineMu.Lock()
+	defer engineMu.Unlock()
+
 	pair := C.GoString(cpair)
 	role := C.GoString(crole)
 	secret := C.GoString(csecret)
@@ -185,6 +193,7 @@ func StartEngine(cpair *C.char, crole *C.char, csecret *C.char) C.int {
 		return -1
 	}
 	deriveIdentity(pair, role, secret)
+	localPublicKey := base64.StdEncoding.EncodeToString(publicKey[:])
 
 	mu.Lock()
 	if tunFd <= 0 {
@@ -211,6 +220,7 @@ func StartEngine(cpair *C.char, crole *C.char, csecret *C.char) C.int {
 	bind := conn.NewDefaultBind()
 	stdBind, ok := bind.(*conn.StdNetBind)
 	if !ok {
+		tunDev.Close()
 		return -4
 	}
 	logger := device.NewLogger(device.LogLevelVerbose, "VPN_GO: ")
@@ -241,7 +251,7 @@ func StartEngine(cpair *C.char, crole *C.char, csecret *C.char) C.int {
 
 	stdBind.OnStunPacket = func(packet []byte, _ *net.UDPAddr) {
 		if ip, port, err := parseStunResponse(packet); err == nil {
-			updateLocalEndpoint(pair, role, ip, port)
+			updateLocalEndpoint(ctx, pair, role, ip, port, localPublicKey)
 		}
 	}
 	if addr, err := net.ResolveUDPAddr("udp", stunServer); err == nil {
@@ -250,6 +260,7 @@ func StartEngine(cpair *C.char, crole *C.char, csecret *C.char) C.int {
 
 	go heartbeatLoop(ctx, pair, role)
 	go listenPeerEndpoint(ctx, pair, oppositeRole(role))
+	go monitorHandshake(ctx, wgDev)
 
 	go func() {
 		for {
@@ -289,24 +300,81 @@ func applyWireGuardConfig(dev *device.Device, ip string, port int, pubKeyB64 str
 	if err := dev.IpcSet(uapi); err != nil {
 		log.Printf("[vpnengine] UAPI Error: %v", err)
 	} else {
-		updateStatus(map[string]interface{}{"state": "CONNECTED", "peerIp": ip, "peerPort": port})
-		log.Printf("[vpnengine] Connected to peer: %s:%d", ip, port)
+		updateStatus(map[string]interface{}{"state": "CONNECTING", "peerIp": ip, "peerPort": port})
+		log.Printf("[vpnengine] Applied peer configuration: %s:%d; waiting for handshake", ip, port)
 	}
 }
 
-func writeEndpointToFirebase(hash, role, ip string, port int) {
+func monitorHandshake(ctx context.Context, dev *device.Device) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+
+		uapi, err := dev.IpcGet()
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Printf("[vpnengine] Failed to read WireGuard handshake status: %v", err)
+			}
+			continue
+		}
+
+		lastHandshake := parseLastHandshake(uapi)
+		state := "CONNECTING"
+		lastHandshakeMs := int64(0)
+		if !lastHandshake.IsZero() {
+			age := time.Since(lastHandshake)
+			lastHandshakeMs = lastHandshake.UnixMilli()
+			if age >= 0 && age < device.RejectAfterTime {
+				state = "CONNECTED"
+			}
+		}
+		updateStatus(map[string]interface{}{
+			"state":           state,
+			"lastHandshakeMs": lastHandshakeMs,
+		})
+	}
+}
+
+func parseLastHandshake(uapi string) time.Time {
+	var seconds, nanoseconds int64
+	for _, line := range strings.Split(uapi, "\n") {
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		switch key {
+		case "last_handshake_time_sec":
+			seconds, _ = strconv.ParseInt(value, 10, 64)
+		case "last_handshake_time_nsec":
+			nanoseconds, _ = strconv.ParseInt(value, 10, 64)
+			if seconds > 0 {
+				return time.Unix(seconds, nanoseconds)
+			}
+		}
+	}
+	return time.Time{}
+}
+
+func writeEndpointToFirebase(ctx context.Context, hash, role, ip string, port int, peerPublicKey string) {
 	url := fmt.Sprintf("%s/pairings/%s/%s.json", firebaseDB, hash, normalizeRole(role))
 	payload := map[string]interface{}{
 		"publicIp":           ip,
 		"publicPort":         port,
-		"wireguardPublicKey": base64.StdEncoding.EncodeToString(publicKey[:]),
+		"wireguardPublicKey": peerPublicKey,
 		"updatedAt":          time.Now().UnixMilli(),
 		"online":             true,
 	}
 	b, _ := json.Marshal(payload)
 
-	req, err := http.NewRequest(http.MethodPut, url, bytes.NewReader(b))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, bytes.NewReader(b))
 	if err != nil {
+		log.Printf("[vpnengine] Firebase Write Error: %v", err)
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -317,7 +385,11 @@ func writeEndpointToFirebase(hash, role, ip string, port int) {
 		log.Printf("[vpnengine] Firebase Write Error: %v", err)
 		return
 	}
-	resp.Body.Close()
+	defer resp.Body.Close()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		log.Printf("[vpnengine] Firebase Write Error: HTTP %s", resp.Status)
+		return
+	}
 	log.Printf("[vpnengine] Firebase Updated for %s: %s:%d", role, ip, port)
 }
 
@@ -441,14 +513,18 @@ func parseStunResponse(resp []byte) (string, int, error) {
 	return "", 0, fmt.Errorf("no XOR-MAPPED-ADDRESS")
 }
 
-func updateLocalEndpoint(hash, role, ip string, port int) {
+func updateLocalEndpoint(ctx context.Context, hash, role, ip string, port int, peerPublicKey string) {
 	mu.Lock()
 	previousIP, _ := status["publicIp"].(string)
 	previousPort, _ := status["publicPort"].(int)
 	status["publicIp"], status["publicPort"] = ip, port
 	mu.Unlock()
 	if previousIP != ip || previousPort != port {
-		writeEndpointToFirebase(hash, role, ip, port)
+		go func() {
+			writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			writeEndpointToFirebase(writeCtx, hash, role, ip, port, peerPublicKey)
+		}()
 	}
 }
 
@@ -526,16 +602,27 @@ func FreeCString(value *C.char) {
 
 //export StopEngine
 func StopEngine() C.int {
+	engineMu.Lock()
+	defer engineMu.Unlock()
+
 	mu.Lock()
-	if cancelFn != nil {
-		cancelFn()
-	}
-	if wgDevice != nil {
-		wgDevice.Close()
-		wgDevice = nil
-	}
+	cancel := cancelFn
+	dev := wgDevice
+	cancelFn = nil
+	wgDevice = nil
+	tunFd = 0
 	stunBind = nil
 	stunAddr = nil
+	if cancel != nil {
+		cancel()
+	}
+	mu.Unlock()
+
+	if dev != nil {
+		dev.Close()
+	}
+
+	mu.Lock()
 	status = map[string]interface{}{"state": "DISCONNECTED"}
 	mu.Unlock()
 	return 0

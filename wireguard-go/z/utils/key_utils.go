@@ -1,14 +1,19 @@
 package utils
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,19 +25,20 @@ import (
 )
 
 type KeyUtils struct {
-	isHost     bool
-	privateKey string
-	publicKey  string
-	stunClient *stun.StunClient
-	db         *db.Client
-	uuid       string
-	deviceName string
-	peer       *models.SignalingPeer
-	current    *models.SignalingPeer
-	mu         sync.Mutex
-	conn       *net.UDPConn
-	keysPath   string
-	secret     string
+	isHost      bool
+	privateKey  string
+	publicKey   string
+	stunClient  *stun.StunClient
+	db          *db.Client
+	databaseURL string
+	uuid        string
+	deviceName  string
+	peer        *models.SignalingPeer
+	current     *models.SignalingPeer
+	mu          sync.Mutex
+	conn        *net.UDPConn
+	keysPath    string
+	secret      string
 
 	OnStartVPN func(config string)
 	OnStopVPN  func()
@@ -49,14 +55,15 @@ type Keys struct {
 	PublicKey  string `json:"publicKey"`
 }
 
-func NewKeyUtils(db *db.Client, isHost bool, deviceName string, uuid string, keysPath string) *KeyUtils {
+func NewKeyUtils(db *db.Client, databaseURL string, isHost bool, deviceName string, uuid string, keysPath string) *KeyUtils {
 	return &KeyUtils{
-		db:         db,
-		isHost:     isHost,
-		deviceName: deviceName,
-		stunClient: stun.NewStunClient(),
-		uuid:       uuid,
-		keysPath:   keysPath,
+		db:          db,
+		databaseURL: databaseURL,
+		isHost:      isHost,
+		deviceName:  deviceName,
+		stunClient:  stun.NewStunClient(),
+		uuid:        uuid,
+		keysPath:    keysPath,
 	}
 }
 
@@ -141,11 +148,11 @@ func (k *KeyUtils) StartVPNShared(ctx context.Context, sendStun func([]byte) err
 		k.stunClient.ProcessPacket(packet)
 	})
 
-	k.stunClient.StartShared(sendStun, func(addr net.IP, port int, changed bool) {
+	if err := k.stunClient.StartShared(sendStun, func(addr net.IP, port int, changed bool) {
 		if changed {
 			nowMilli := time.Now().UnixMilli()
 			k.mu.Lock()
-			k.current = &models.SignalingPeer{
+			current := models.SignalingPeer{
 				UID:                k.deviceName,
 				PublicIP:           addr.String(),
 				PublicPort:         port,
@@ -157,10 +164,14 @@ func (k *KeyUtils) StartVPNShared(ctx context.Context, sendStun func([]byte) err
 				LastSeen:           nowMilli,
 				ProtocolVersion:    1,
 			}
+			k.current = &current
+			peerData := current.ToMap()
 			id := k.uuid
 			k.mu.Unlock()
 
+			fmt.Printf("[vpnengine] STUN endpoint changed to %s:%d\n", addr, port)
 			if id == "" {
+				fmt.Printf("[vpnengine] Cannot publish STUN endpoint: pairing ID is empty\n")
 				return
 			}
 
@@ -174,14 +185,21 @@ func (k *KeyUtils) StartVPNShared(ctx context.Context, sendStun func([]byte) err
 			path := fmt.Sprintf("pairings/%s/%s", id, role)
 			fmt.Printf("[vpnengine] Publishing local endpoint to Firebase: %s\n", path)
 
-			err := k.db.NewRef(path).Update(ctx, k.current.ToMap())
-			if err != nil {
-				fmt.Printf("[vpnengine] Error publishing to Firebase: %v\n", err)
-			}
-
 			k.Rerun()
+
+			go func() {
+				writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+				if err := k.db.NewRef(path).Update(writeCtx, peerData); err != nil {
+					fmt.Printf("[vpnengine] Error publishing to Firebase: %v\n", err)
+					return
+				}
+				fmt.Printf("[vpnengine] Published local endpoint to Firebase: %s:%d\n", addr, port)
+			}()
 		}
-	})
+	}); err != nil {
+		fmt.Printf("[vpnengine] Failed to start STUN endpoint discovery: %v\n", err)
+	}
 }
 
 func (k *KeyUtils) Rerun() {
@@ -193,7 +211,16 @@ func (k *KeyUtils) Rerun() {
 	secret := k.secret
 	k.mu.Unlock()
 
-	if p == nil || c == nil || privKey == "" {
+	if p == nil {
+		fmt.Printf("[vpnengine] Cannot apply WireGuard config: peer data has not arrived from Firebase\n")
+		return
+	}
+	if c == nil {
+		fmt.Printf("[vpnengine] Cannot apply WireGuard config: local STUN endpoint is not ready\n")
+		return
+	}
+	if privKey == "" {
+		fmt.Printf("[vpnengine] Cannot apply WireGuard config: local private key is empty\n")
 		return
 	}
 	if p.PublicIP == "" || p.PublicPort <= 0 || p.WireguardPublicKey == "" {
@@ -220,9 +247,12 @@ func (k *KeyUtils) Rerun() {
 		return
 	}
 
-	if k.OnStartVPN != nil {
-		k.OnStartVPN(config)
+	if k.OnStartVPN == nil {
+		fmt.Printf("[vpnengine] Cannot apply WireGuard config: Linux VPN callback is not registered\n")
+		return
 	}
+	fmt.Printf("[vpnengine] Applying peer endpoint %s:%d; replacing peer to restart handshake\n", p.PublicIP, p.PublicPort)
+	k.OnStartVPN(config)
 }
 
 func (k *KeyUtils) StartPeerListener(ctx context.Context) {
@@ -231,56 +261,251 @@ func (k *KeyUtils) StartPeerListener(ctx context.Context) {
 		role = "slave"
 	}
 
-	// FIX: Changed path from "peers" to "pairings"
 	path := fmt.Sprintf("pairings/%s/%s", k.uuid, role)
-	query := k.db.NewRef(path)
+	streamURL, err := url.Parse(strings.TrimRight(k.databaseURL, "/"))
+	if err != nil || (streamURL.Scheme != "http" && streamURL.Scheme != "https") || streamURL.Host == "" {
+		fmt.Printf("[vpnengine] Invalid Firebase database URL %q\n", k.databaseURL)
+		return
+	}
+	streamURL.Path = strings.TrimRight(streamURL.Path, "/") + "/" + path + ".json"
 
-	fmt.Printf("[vpnengine] Starting peer listener on Firebase: %s\n", path)
+	fmt.Printf("[vpnengine] Starting Firebase peer stream: %s\n", path)
 
 	go func() {
-		ticker := time.NewTicker(3 * time.Second)
-		defer ticker.Stop()
-
+		backoff := time.Second
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
-				var data map[string]interface{}
-				if err := query.Get(ctx, &data); err != nil {
-					fmt.Printf("[vpnengine] Firebase peer lookup failed: %v\n", err)
-					continue
-				}
-				if data == nil {
-					fmt.Printf("[vpnengine] No peer data at %s\n", path)
-					continue
-				}
+			default:
+			}
 
-				k.mu.Lock()
-				var previous models.SignalingPeer
-				if k.peer != nil {
-					previous = *k.peer
+			startedAt := time.Now()
+			err := k.consumePeerStream(ctx, streamURL.String(), path)
+			if time.Since(startedAt) >= 30*time.Second {
+				backoff = time.Second
+			}
+			if err != nil {
+				if ctx.Err() != nil {
+					return
 				}
-				k.peer = &models.SignalingPeer{
-					UID:                getString(data, "uid"),
-					PublicIP:           getString(data, "publicIp"),
-					PublicPort:         getInt(data, "publicPort"),
-					WireguardPublicKey: getString(data, "wireguardPublicKey"),
-					DeviceName:         getString(data, "deviceName"),
-					Online:             getBool(data, "online"),
-					NetworkType:        getString(data, "networkType"),
-				}
-				peer := *k.peer
-				k.mu.Unlock()
+				fmt.Printf("[vpnengine] Firebase peer stream disconnected: %v\n", err)
+			}
 
-				changed := previous.PublicIP == "" || peer.PublicIP != previous.PublicIP || peer.PublicPort != previous.PublicPort || peer.WireguardPublicKey != previous.WireguardPublicKey
-				if changed {
-					fmt.Printf("[vpnengine] Peer endpoint updated: %s:%d publicKeyPresent=%t\n", peer.PublicIP, peer.PublicPort, peer.WireguardPublicKey != "")
-					k.Rerun()
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
 				}
+				return
+			case <-timer.C:
+			}
+			backoff *= 2
+			if backoff > 30*time.Second {
+				backoff = 30 * time.Second
 			}
 		}
 	}()
+}
+
+func (k *KeyUtils) consumePeerStream(ctx context.Context, streamURL, path string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, streamURL, nil)
+	if err != nil {
+		return fmt.Errorf("create request: %w", err)
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Cache-Control", "no-cache")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("connect: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if readErr != nil {
+			return fmt.Errorf("unexpected HTTP status %s (read response: %w)", resp.Status, readErr)
+		}
+		return fmt.Errorf("unexpected HTTP status %s: %s", resp.Status, strings.TrimSpace(string(body)))
+	}
+
+	fmt.Printf("[vpnengine] Firebase peer stream connected at %s\n", path)
+	current := make(map[string]interface{})
+	return readSSE(resp.Body, func(eventType string, eventData []byte) error {
+		switch eventType {
+		case "keep-alive":
+			return nil
+		case "cancel", "auth_revoked":
+			return fmt.Errorf("Firebase SSE %s: %s", eventType, strings.TrimSpace(string(eventData)))
+		case "put", "patch":
+			current, err = applyRTDBEvent(current, eventType, eventData)
+			if err != nil {
+				return fmt.Errorf("decode Firebase %s event: %w", eventType, err)
+			}
+			k.updatePeer(current, path)
+			return nil
+		default:
+			return nil
+		}
+	})
+}
+
+func readSSE(reader io.Reader, handle func(eventType string, data []byte) error) error {
+	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(make([]byte, 4096), 1024*1024)
+	eventType := ""
+	var dataLines []string
+	dispatch := func() error {
+		if eventType == "" && len(dataLines) == 0 {
+			return nil
+		}
+		if eventType == "" {
+			eventType = "message"
+		}
+		err := handle(eventType, []byte(strings.Join(dataLines, "\n")))
+		eventType = ""
+		dataLines = dataLines[:0]
+		return err
+	}
+
+	for scanner.Scan() {
+		line := strings.TrimSuffix(scanner.Text(), "\r")
+		if line == "" {
+			if err := dispatch(); err != nil {
+				return err
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		field, value, hasValue := strings.Cut(line, ":")
+		if !hasValue {
+			value = ""
+		} else {
+			value = strings.TrimPrefix(value, " ")
+		}
+		switch field {
+		case "event":
+			eventType = value
+		case "data":
+			dataLines = append(dataLines, value)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	if err := dispatch(); err != nil {
+		return err
+	}
+	return io.EOF
+}
+
+func applyRTDBEvent(current map[string]interface{}, eventType string, eventData []byte) (map[string]interface{}, error) {
+	var event struct {
+		Path string          `json:"path"`
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(eventData, &event); err != nil {
+		return nil, err
+	}
+	var value interface{}
+	if err := json.Unmarshal(event.Data, &value); err != nil {
+		return nil, err
+	}
+
+	eventPath := strings.Trim(event.Path, "/")
+	switch eventType {
+	case "put":
+		if eventPath == "" {
+			if value == nil {
+				return nil, nil
+			}
+			root, ok := value.(map[string]interface{})
+			if !ok {
+				return nil, fmt.Errorf("expected object at root, got %T", value)
+			}
+			return root, nil
+		}
+		if current == nil {
+			current = make(map[string]interface{})
+		}
+		setRTDBPath(current, eventPath, value)
+	case "patch":
+		patch, ok := value.(map[string]interface{})
+		if !ok {
+			return current, fmt.Errorf("expected object in patch, got %T", value)
+		}
+		if current == nil {
+			current = make(map[string]interface{})
+		}
+		for key, patchValue := range patch {
+			path := strings.Trim(strings.Join([]string{eventPath, key}, "/"), "/")
+			setRTDBPath(current, path, patchValue)
+		}
+	default:
+		return current, nil
+	}
+	return current, nil
+}
+
+func setRTDBPath(root map[string]interface{}, path string, value interface{}) {
+	segments := strings.Split(path, "/")
+	current := root
+	for _, segment := range segments[:len(segments)-1] {
+		child, ok := current[segment].(map[string]interface{})
+		if !ok {
+			child = make(map[string]interface{})
+			current[segment] = child
+		}
+		current = child
+	}
+	last := segments[len(segments)-1]
+	if value == nil {
+		delete(current, last)
+		return
+	}
+	current[last] = value
+}
+
+func (k *KeyUtils) updatePeer(data map[string]interface{}, path string) {
+	if data == nil {
+		k.mu.Lock()
+		k.peer = nil
+		k.mu.Unlock()
+		fmt.Printf("[vpnengine] No peer data at %s\n", path)
+		return
+	}
+
+	k.mu.Lock()
+	var previous models.SignalingPeer
+	if k.peer != nil {
+		previous = *k.peer
+	}
+	k.peer = &models.SignalingPeer{
+		UID:                getString(data, "uid"),
+		PublicIP:           getString(data, "publicIp"),
+		PublicPort:         getInt(data, "publicPort"),
+		WireguardPublicKey: getString(data, "wireguardPublicKey"),
+		DeviceName:         getString(data, "deviceName"),
+		Online:             getBool(data, "online"),
+		NetworkType:        getString(data, "networkType"),
+	}
+	peer := *k.peer
+	k.mu.Unlock()
+
+	changed := previous.PublicIP == "" || peer.PublicIP != previous.PublicIP || peer.PublicPort != previous.PublicPort || peer.WireguardPublicKey != previous.WireguardPublicKey
+	if changed {
+		fmt.Printf("[vpnengine] Firebase peer changed: %s:%d -> %s:%d (public key changed=%t)\n",
+			previous.PublicIP, previous.PublicPort, peer.PublicIP, peer.PublicPort,
+			peer.WireguardPublicKey != previous.WireguardPublicKey)
+		k.Rerun()
+	}
 }
 
 func (k *KeyUtils) GetStunClient() *stun.StunClient {

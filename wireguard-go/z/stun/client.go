@@ -114,7 +114,7 @@ func (c *StunClient) listenLoop() {
 			}
 
 			c.mu.Lock()
-			changed := c.publicAddress == nil || !c.publicAddress.Equal(res.Address)
+			changed := c.publicAddress == nil || !c.publicAddress.Equal(res.Address) || c.publicPort != res.Port
 			c.publicAddress = res.Address
 			c.publicPort = res.Port
 			cb := c.onEndpointChanged
@@ -223,7 +223,7 @@ func (c *StunClient) ProcessPacket(buf []byte) {
 	}
 
 	c.mu.Lock()
-	changed := c.publicAddress == nil || !c.publicAddress.Equal(res.Address)
+	changed := c.publicAddress == nil || !c.publicAddress.Equal(res.Address) || c.publicPort != res.Port
 	c.publicAddress = res.Address
 	c.publicPort = res.Port
 	cb := c.onEndpointChanged

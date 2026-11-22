@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux && !android
 
 package main
 
@@ -56,6 +56,7 @@ func main() {
 
 	keys := utils.NewKeyUtils(
 		dbClient,
+		databaseURL,
 		isHost,
 		deviceName,
 		uuid,
