@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.VpnService
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import com.shiva2232.orbitx.HomeVpnService
 import com.shiva2232.orbitx.OrbitxConfigStore
@@ -21,23 +22,31 @@ class BootReceiver : BroadcastReceiver() {
             return
         }
 
-        reconnectSavedWifi(context)
-        if (VpnService.prepare(context) != null) {
-            Log.e(TAG, "VPN permission has not been granted; run the ADB start command once")
-            return
-        }
-
-        val serviceIntent = Intent(context, HomeVpnService::class.java)
-            .setAction(HomeVpnService.ACTION_START)
-            .putExtra(HomeVpnService.EXTRA_PAIRING_HASH, config.pairingHash)
-            .putExtra(HomeVpnService.EXTRA_ROLE, config.role)
-            .putExtra(HomeVpnService.EXTRA_SECRET, config.secret)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            StartForegroundServiceApi26.start(context, serviceIntent)
-        } else {
-            context.startService(serviceIntent)
-        }
-        Log.i(TAG, "Requested VPN autostart")
+        val pendingResult = goAsync()
+        Thread({
+            try {
+                reconnectSavedWifi(context)
+                if (VpnService.prepare(context) != null) {
+                    Log.e(TAG, "VPN permission has not been granted; run the ADB start command once")
+                } else {
+                    val serviceIntent = Intent(context, HomeVpnService::class.java)
+                        .setAction(HomeVpnService.ACTION_START)
+                        .putExtra(HomeVpnService.EXTRA_PAIRING_HASH, config.pairingHash)
+                        .putExtra(HomeVpnService.EXTRA_ROLE, config.role)
+                        .putExtra(HomeVpnService.EXTRA_SECRET, config.secret)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        StartForegroundServiceApi26.start(context, serviceIntent)
+                    } else {
+                        context.startService(serviceIntent)
+                    }
+                    Log.i(TAG, "Requested VPN autostart")
+                }
+            } catch (error: Exception) {
+                Log.e(TAG, "Boot autostart failed", error)
+            } finally {
+                pendingResult.finish()
+            }
+        }, "orbitx-headless-boot").start()
     }
 
     @Suppress("DEPRECATION")
@@ -49,13 +58,27 @@ class BootReceiver : BroadcastReceiver() {
             return
         }
         if (!wifi.isWifiEnabled && !wifi.setWifiEnabled(true)) {
-            Log.e(TAG, "Could not enable Wi-Fi during boot")
+            Log.e(TAG, "Could not request Wi-Fi enable during boot")
             return
         }
-        val saved = wifi.configuredNetworks
+        val deadline = SystemClock.elapsedRealtime() + 8_000
+        while (!wifi.isWifiEnabled && SystemClock.elapsedRealtime() < deadline) {
+            SystemClock.sleep(250)
+        }
+        if (!wifi.isWifiEnabled) {
+            Log.e(TAG, "Wi-Fi did not enable during boot")
+            return
+        }
+
+        var saved = wifi.configuredNetworks
             ?.firstOrNull { it.SSID == quoted(ssid) }
+        while (saved == null && SystemClock.elapsedRealtime() < deadline) {
+            SystemClock.sleep(250)
+            saved = wifi.configuredNetworks
+                ?.firstOrNull { it.SSID == quoted(ssid) }
+        }
         if (saved == null) {
-            Log.e(TAG, "Configured Wi-Fi network is not saved")
+            Log.e(TAG, "Configured Wi-Fi network is not available after Wi-Fi enabled")
             return
         }
         if (!wifi.enableNetwork(saved.networkId, true) || !wifi.reconnect()) {

@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f5f7fb">
+    <title>OrbitX Call</title>
+    <link rel="stylesheet" href="/style.css">
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <main class="shell">
+      <header class="topbar">
+        <a class="brand" href="/" aria-label="OrbitX Call home">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 32 32"><path d="M7 16h18M16 7v18M9.6 9.6l12.8 12.8m0-12.8L9.6 22.4"/></svg>
+          </span>
+          <span>orbitx<span class="brand-light">call</span></span>
+        </a>
+        <div class="topbar-note"><span class="secure-dot"></span> Private peer session</div>
+      </header>
+
+      <section id="setup" class="setup-view">
+        <div class="hero-copy">
+          <p class="eyebrow">A quieter way to connect</p>
+          <h1>Good conversations<br>start <span>face to face.</span></h1>
+          <p class="hero-description">Private video calls and messages relayed over your Wi-Fi or VPN connection. No account needed.</p>
+        </div>
+        <div class="setup-card">
+          <div class="card-heading">
+            <div>
+              <p class="eyebrow">Start a session</p>
+              <h2>Choose your side</h2>
+            </div>
+            <span class="step-number">01</span>
+          </div>
+          <div class="role-switch" role="group" aria-label="Choose your session role">
+            <button type="button" class="role-option selected" data-role="A" aria-pressed="true">
+              <span class="role-letter">A</span>
+              <span><strong>Connect as A</strong><small>Automatically match your pinned peer</small></span>
+            </button>
+            <button type="button" class="role-option" data-role="B" aria-pressed="false">
+              <span class="role-letter">B</span>
+              <span><strong>Connect as B</strong><small>Automatically match your pinned peer</small></span>
+            </button>
+          </div>
+          <p id="setup-hint" class="form-hint">First-time devices pair automatically with the oldest waiting opposite role.</p>
+          <button id="start-button" class="button button-primary button-wide" type="button">
+            <span id="start-label">Connect as A</span>
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10h11m-4-4 4 4-4 4"/></svg>
+          </button>
+          <p class="privacy-note"><span aria-hidden="true">⌁</span> A persistent browser key automatically authenticates returning devices.</p>
+          <p id="setup-error" class="error-message" role="alert" hidden></p>
+        </div>
+        <div class="feature-row" aria-label="Session features">
+          <span><i class="feature-icon icon-video"></i> Video &amp; voice</span>
+          <span><i class="feature-icon icon-chat"></i> Instant messaging</span>
+          <span><i class="feature-icon icon-lock"></i> No account required</span>
+        </div>
+      </section>
+
+      <section id="session" class="session-view" hidden>
+        <header class="session-header">
+          <div class="session-title">
+            <p class="eyebrow">Private session</p>
+            <h1 id="session-heading">Your room</h1>
+          </div>
+          <div class="connection-pill" id="connection-pill"><span class="connection-dot"></span><span id="connection-label">Connecting securely</span></div>
+        </header>
+
+        <div class="workspace">
+          <section class="video-area" aria-label="Call controls and video">
+            <div class="video-grid">
+              <div class="video-tile remote-tile">
+                <canvas id="remote-canvas" aria-label="Peer's live video"></canvas>
+                <div id="remote-placeholder" class="video-placeholder">
+                  <span class="avatar">P</span>
+                  <strong id="remote-label">Waiting for your peer</strong>
+                  <small>They'll appear here when the call connects</small>
+                </div>
+                <span class="video-caption">Peer</span>
+              </div>
+              <div class="video-tile local-tile">
+                <video id="local-video" autoplay playsinline muted></video>
+                <div id="local-placeholder" class="local-placeholder"><span class="avatar avatar-small">Y</span><span>You</span></div>
+                <span class="video-caption">You</span>
+              </div>
+            </div>
+            <div id="incoming-call" class="incoming-call" hidden>
+              <span class="ring-icon" aria-hidden="true">↗</span>
+              <span><strong>Incoming call</strong><small>Your peer is calling</small></span>
+              <button id="decline-call" class="button button-subtle" type="button">Decline</button>
+              <button id="accept-call" class="button button-accept" type="button">Answer</button>
+            </div>
+            <div class="call-toolbar">
+              <div class="call-state"><span class="call-state-dot"></span><span id="call-label">Ready when you are</span></div>
+              <div class="call-actions">
+                <button id="mute-button" class="icon-button" type="button" aria-label="Mute microphone" title="Mute microphone" disabled><svg viewBox="0 0 24 24"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm-7-3a7 7 0 0 0 14 0m-7 7v3m-4 0h8"/></svg></button>
+                <button id="camera-button" class="icon-button" type="button" aria-label="Turn camera off" title="Turn camera off" disabled><svg viewBox="0 0 24 24"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="m16 10 5-3v10l-5-3z"/></svg></button>
+                <button id="call-button" class="button button-call" type="button" disabled><svg viewBox="0 0 24 24"><path d="M7 4h3l2 5-2 2a15 15 0 0 0 3 3l2-2 5 2v3a2 2 0 0 1-2 2A16 16 0 0 1 5 6a2 2 0 0 1 2-2Z"/></svg><span>Start call</span></button>
+                <button id="hangup-button" class="button button-hangup" type="button" hidden><svg viewBox="0 0 24 24"><path d="m4 9 2-2a2 2 0 0 1 2-.4l3 1a2 2 0 0 1 1.2 1.4l.4 2h2.8l.4-2A2 2 0 0 1 17 7.6l3-1a2 2 0 0 1 2 .4l2 2"/></svg>End call</button>
+              </div>
+            </div>
+            <p id="media-error" class="error-message" role="alert" hidden></p>
+          </section>
+
+          <aside class="chat-panel" aria-label="Session messages">
+            <div class="chat-heading">
+              <div><p class="eyebrow">Stay in touch</p><h2>Messages</h2></div>
+              <span id="chat-status" class="chat-status">Waiting for peer</span>
+            </div>
+            <div id="chat-messages" class="chat-messages" aria-live="polite">
+              <div id="chat-empty" class="chat-empty"><span class="chat-empty-icon">···</span><strong>Your conversation starts here</strong><small>Messages are delivered privately to your peer.</small></div>
+            </div>
+            <form id="chat-form" class="chat-form">
+              <label class="sr-only" for="chat-input">Write a message</label>
+              <input id="chat-input" type="text" maxlength="2000" placeholder="Write a message..." autocomplete="off" disabled>
+              <button id="send-button" type="submit" aria-label="Send message" disabled><svg viewBox="0 0 24 24"><path d="m4 4 17 8-17 8 3-8-3-8Zm3 8h14"/></svg></button>
+            </form>
+            <p class="chat-footnote"><span class="secure-dot"></span> Messages and compressed media relay over the secure server connection</p>
+          </aside>
+        </div>
+        <footer class="session-footer"><span id="peer-uid-label">Your peer UID is generated for this browser session.</span><button id="leave-button" class="text-button" type="button">Leave session</button></footer>
+      </section>
+
+      <footer class="page-footer"><span>OrbitX Call</span><span>Server-relayed media · No account · No recording</span></footer>
+    </main>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  </body>
+</html>

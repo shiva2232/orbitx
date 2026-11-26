@@ -7,25 +7,18 @@ import android.app.Activity
 import android.net.wifi.WifiConfiguration
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import com.shiva2232.orbitx.OrbitxConfigStore
 
 class WifiNetworkReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == ACTION_CONFIGURE_WIFI) {
+            configureWifiAsync(context, intent)
+            return
+        }
+
         val result = when (intent.action) {
-            ACTION_CONFIGURE_WIFI -> {
-                val ssid = intent.getStringExtra(EXTRA_SSID)
-                val security = intent.getStringExtra(EXTRA_SECURITY)?.lowercase()
-                val password = intent.getStringExtra(EXTRA_PASSWORD).orEmpty()
-                val hidden = intent.getBooleanExtra(EXTRA_HIDDEN, false)
-                when {
-                    ssid.isNullOrEmpty() -> "ERROR: SSID is required."
-                    ssid.toByteArray(Charsets.UTF_8).size > 32 -> "ERROR: SSID must be at most 32 UTF-8 bytes."
-                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
-                        "ERROR: Android 10+ restricts this legacy Wi-Fi API; use the device's supported system Wi-Fi command."
-                    else -> configureLegacyNetwork(context, ssid, security, password, hidden)
-                }
-            }
             ACTION_SCAN_WIFI -> scanWifi(context)
             ACTION_GET_SCAN_RESULTS -> getScanResults(context)
             else -> return
@@ -35,6 +28,37 @@ class WifiNetworkReceiver : BroadcastReceiver() {
         setResultCode(if (success) Activity.RESULT_OK else Activity.RESULT_CANCELED)
         setResultData(result)
         Log.i(TAG, result)
+    }
+
+    private fun configureWifiAsync(context: Context, intent: Intent) {
+        val pendingResult = goAsync()
+        val ssid = intent.getStringExtra(EXTRA_SSID)
+        val security = intent.getStringExtra(EXTRA_SECURITY)?.lowercase()
+        val password = intent.getStringExtra(EXTRA_PASSWORD).orEmpty()
+        val hidden = intent.getBooleanExtra(EXTRA_HIDDEN, false)
+
+        Thread({
+            try {
+                val result = when {
+                    ssid.isNullOrEmpty() -> "ERROR: SSID is required."
+                    ssid.toByteArray(Charsets.UTF_8).size > 32 ->
+                        "ERROR: SSID must be at most 32 UTF-8 bytes."
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
+                        "ERROR: Android 10+ restricts this legacy Wi-Fi API; use the device's supported system Wi-Fi command."
+                    else -> configureLegacyNetwork(context, ssid, security, password, hidden)
+                }
+                pendingResult.setResultCode(if (result.startsWith("OK:")) Activity.RESULT_OK else Activity.RESULT_CANCELED)
+                pendingResult.setResultData(result)
+                Log.i(TAG, result)
+            } catch (error: Exception) {
+                val message = "ERROR: Wi-Fi setup failed: ${error.message ?: error.javaClass.simpleName}"
+                pendingResult.setResultCode(Activity.RESULT_CANCELED)
+                pendingResult.setResultData(message)
+                Log.e(TAG, message, error)
+            } finally {
+                pendingResult.finish()
+            }
+        }, "orbitx-headless-wifi-config").start()
     }
 
     @Suppress("DEPRECATION")
@@ -47,6 +71,26 @@ class WifiNetworkReceiver : BroadcastReceiver() {
     ): String {
         val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             ?: return "ERROR: Android Wi-Fi service is unavailable."
+        val deadline = SystemClock.elapsedRealtime() + WIFI_ENABLE_TIMEOUT_MS
+        if (!wifi.isWifiEnabled && !wifi.setWifiEnabled(true)) {
+            return "ERROR: Android could not enable Wi-Fi."
+        }
+        while (!wifi.isWifiEnabled && SystemClock.elapsedRealtime() < deadline) {
+            SystemClock.sleep(WIFI_POLL_INTERVAL_MS)
+        }
+        if (!wifi.isWifiEnabled) {
+            return "ERROR: Wi-Fi did not enable before the setup timeout."
+        }
+
+        var networks = wifi.configuredNetworks
+        while (networks == null && SystemClock.elapsedRealtime() < deadline) {
+            SystemClock.sleep(WIFI_POLL_INTERVAL_MS)
+            networks = wifi.configuredNetworks
+        }
+        if (networks == null) {
+            return "ERROR: Android's configured Wi-Fi list is unavailable."
+        }
+
         val config = WifiConfiguration().apply {
             SSID = quoted(ssid)
             hiddenSSID = hidden
@@ -80,11 +124,7 @@ class WifiNetworkReceiver : BroadcastReceiver() {
         }
 
         return try {
-            if (!wifi.isWifiEnabled && !wifi.setWifiEnabled(true)) {
-                return "ERROR: Android could not enable Wi-Fi."
-            }
-            val existing = wifi.configuredNetworks
-                ?.firstOrNull { it.SSID == config.SSID }
+            val existing = networks.firstOrNull { it.SSID == config.SSID }
             if (existing != null) config.networkId = existing.networkId
 
             val networkId = if (existing == null) {
@@ -159,6 +199,8 @@ class WifiNetworkReceiver : BroadcastReceiver() {
         "\"${value.replace("\\", "\\\\").replace("\"", "\\\"")}\""
 
     private companion object {
+        const val WIFI_ENABLE_TIMEOUT_MS = 8_000L
+        const val WIFI_POLL_INTERVAL_MS = 250L
         const val ACTION_CONFIGURE_WIFI = "com.shiva2232.orbitx.headless.CONFIGURE_WIFI"
         const val ACTION_SCAN_WIFI = "com.shiva2232.orbitx.headless.SCAN_WIFI"
         const val ACTION_GET_SCAN_RESULTS = "com.shiva2232.orbitx.headless.GET_WIFI_SCAN_RESULTS"
