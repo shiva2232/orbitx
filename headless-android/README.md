@@ -40,6 +40,41 @@ and mobile data enabled; it disables boot autostart until `start`/`continue` is
 run again. The default ADB serial is `19f8a041`; pass `-Serial <adb-serial>` if
 it changes.
 
+## Root Wi-Fi client connection
+
+If Android's Wi-Fi service cannot enable the radio, use the root helper to scan
+and switch `wlan0` from hotspot mode to Wi-Fi client mode:
+
+```powershell
+.\run.headless.ps1 -Action wifi-connect
+```
+
+The command copies `headless-android\wifi-on.sh` over SSH to
+`root@192.168.100.1:2222`, displays the scan results, and prompts for the SSID,
+security (`wpa2` or `open`), and a hidden Wi-Fi password. Override the SSH
+endpoint with `-WifiSshHost`, `-WifiSshPort`, or `-WifiSshUser` if needed.
+The helper uses `iwlist` when available; if scanning is unavailable, you can
+still enter a known SSID manually.
+
+This root operation stops the hotspot and changes the system
+`wpa_supplicant.conf`; the SSH connection may drop while the dongle connects.
+Keep USB ADB attached to check the interface and per-run log at
+`/data/local/tmp/orbitx-wifi-on-<run-id>.log`. The
+password is not stored in the repository or passed as a process argument; the
+helper stages it in a mode-600 temporary file on the device and removes that
+file when setup starts. The profile is stored as `system:wifi` with mode 660
+for `wpa_supplicant`; its control-socket directory uses `wifi:wifi` with mode
+770. The original profile backup uses mode 600; the diagnostic log is
+`root:shell` mode 640 so USB ADB can read it.
+The helper changes the current runtime only; it does not change boot services,
+so whether the dongle stays in client mode after reboot depends on its firmware.
+Root, directory write access, and required ownership changes are checked before
+stopping the hotspot, and the runner verifies ADB is ready first. SSH connection
+setup times out after 10 seconds. Scans,
+supplicant startup, authentication, DHCP, and address acquisition all have
+finite timeouts. The helper requires the BusyBox `timeout` applet and stops
+before changing Wi-Fi if that applet is unavailable.
+
 ## Build and configure
 
 From the repository root in PowerShell:
