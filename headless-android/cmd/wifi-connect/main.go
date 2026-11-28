@@ -110,98 +110,6 @@ func dialSSH(host string, port int, user, password string) (*ssh.Client, error) 
 	return ssh.Dial("tcp", net.JoinHostPort(host, strconv.Itoa(port)), cfg)
 }
 
-func shellSession(client *ssh.Client) (*ssh.Session, io.WriteCloser, *bytes.Buffer, error) {
-	sess, err := client.NewSession()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	stdin, err := sess.StdinPipe()
-	if err != nil {
-		sess.Close()
-		return nil, nil, nil, err
-	}
-	var out bytes.Buffer
-	sess.Stdout = &out
-	sess.Stderr = &out
-	if err := sess.Shell(); err != nil {
-		sess.Close()
-		return nil, nil, nil, fmt.Errorf("shell: %w", err)
-	}
-	return sess, stdin, &out, nil
-}
-
-func uploadScript(client *ssh.Client, remotePath string, content []byte) error {
-	// The SSH server on this dongle (ssh/main.go) handles "exec" via
-	// cmd.CombinedOutput() with no stdin and closes the channel after one
-	// command.  The "shell" handler pipes channel↔stdin/stdout, so we use a
-	// shell session and write commands over stdin instead.
-	sess, stdin, out, err := shellSession(client)
-	if err != nil {
-		return err
-	}
-	defer sess.Close()
-
-	// Normalize CRLF → LF for Android /system/bin/sh.
-	normalized := bytes.ReplaceAll(content, []byte("\r\n"), []byte("\n"))
-	encoded := base64.StdEncoding.EncodeToString(normalized)
-	tmp := remotePath + ".b64"
-
-	// Write base64 blob in 60-char chunks (safe for all shell implementations).
-	fmt.Fprintf(stdin, ": > %s\n", tmp)
-	for i := 0; i < len(encoded); i += 60 {
-		end := i + 60
-		if end > len(encoded) {
-			end = len(encoded)
-		}
-		fmt.Fprintf(stdin, "/system/bin/busybox printf '%%s' '%s' >> %s\n", encoded[i:end], tmp)
-	}
-	fmt.Fprintf(stdin, "/system/bin/busybox base64 -d '%s' > '%s' && rm -f '%s' && chmod 700 '%s' && echo UPLOAD_OK\n", tmp, remotePath, tmp, remotePath)
-	fmt.Fprintf(stdin, "exit\n")
-	stdin.Close()
-
-	if err := sess.Wait(); err != nil {
-		return fmt.Errorf("%w: %s", err, strings.TrimSpace(out.String()))
-	}
-	if !strings.Contains(out.String(), "UPLOAD_OK") {
-		return fmt.Errorf("upload verification failed:\n%s", out.String())
-	}
-	return nil
-}
-
-func startWifiApply(client *ssh.Client, ssid, password, remoteLog string) error {
-	sess, stdin, out, err := shellSession(client)
-	if err != nil {
-		return err
-	}
-	defer sess.Close()
-
-	ssidB64 := base64.StdEncoding.EncodeToString([]byte(ssid))
-	passB64 := base64.StdEncoding.EncodeToString([]byte(password))
-
-	fmt.Fprintf(stdin,
-		"umask 077 && "+
-			"s=\"$(/system/bin/busybox printf '%%s' '%s' | /system/bin/busybox base64 -d)\" && "+
-			"p=\"$(/system/bin/busybox printf '%%s' '%s' | /system/bin/busybox base64 -d)\" && "+
-			"creds=/data/local/tmp/orbitx-wifi-credentials.$$ && "+
-			"/system/bin/busybox printf '%%s\\n%%s\\n' \"$s\" \"$p\" > \"$creds\" && "+
-			"chmod 600 \"$creds\" && : > %s && chown 0:2000 %s && chmod 640 %s && "+
-			"/system/bin/busybox nohup sh %s --apply \"$creds\" %s </dev/null >>%s 2>&1 & echo APPLY_OK\n",
-		ssidB64, passB64,
-		remoteLog, remoteLog, remoteLog,
-		remoteWifiCli, remoteLog, remoteLog,
-	)
-	fmt.Fprintf(stdin, "exit\n")
-	stdin.Close()
-
-	if err := sess.Wait(); err != nil {
-		return fmt.Errorf("%w: %s", err, strings.TrimSpace(out.String()))
-	}
-	if !strings.Contains(out.String(), "APPLY_OK") {
-		return fmt.Errorf("apply command failed:\n%s", out.String())
-	}
-	return nil
-}
-
 func loadOrbitxConfig(explicitDir string) map[string]string {
 	cfg := make(map[string]string)
 	var dirs []string
@@ -328,4 +236,143 @@ func exitIfErr(action string, err error) {
 func fatalf(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "wifi-connect: "+format+"\n", args...)
 	os.Exit(1)
+}
+
+func runRemote(client *ssh.Client, command string) ([]byte, error) {
+	fmt.Println("[SSH] Opening session...")
+
+	sess, err := client.NewSession()
+	if err != nil {
+		return nil, fmt.Errorf("NewSession: %w", err)
+	}
+	defer sess.Close()
+
+	fmt.Println("[SSH] Sending exec request...")
+
+	out, err := sess.CombinedOutput(command)
+	if err != nil {
+		return out, fmt.Errorf("CombinedOutput: %w; output=%q", err, out)
+	}
+
+	fmt.Printf("[SSH] Command completed: %q\n", strings.TrimSpace(string(out)))
+	return out, nil
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
+
+func uploadScript(client *ssh.Client, remotePath string, content []byte) error {
+	normalized := bytes.ReplaceAll(content, []byte("\r\n"), []byte("\n"))
+	encoded := base64.StdEncoding.EncodeToString(normalized)
+
+	tmp := remotePath + ".b64"
+
+	// Create an empty temporary file.
+	out, err := runRemote(client,
+		"umask 077; : > "+shellQuote(tmp))
+	if err != nil {
+		return fmt.Errorf("creating upload file: %w: %s", err, out)
+	}
+
+	// Upload in small chunks using independent exec requests.
+	for i := 0; i < len(encoded); i += 60 {
+		end := i + 60
+		if end > len(encoded) {
+			end = len(encoded)
+		}
+
+		chunk := encoded[i:end]
+
+		cmd := "/system/bin/busybox printf '%s' '" +
+			chunk + "' >> " + shellQuote(tmp)
+
+		out, err = runRemote(client, cmd)
+		if err != nil {
+			return fmt.Errorf("uploading chunk at %d: %w: %s",
+				i, err, out)
+		}
+	}
+
+	// Decode, install and set permissions.
+	cmd := "/system/bin/busybox base64 -d " +
+		shellQuote(tmp) + " > " + shellQuote(remotePath) +
+		" && rm -f " + shellQuote(tmp) +
+		" && chmod 700 " + shellQuote(remotePath) +
+		" && echo UPLOAD_OK"
+
+	out, err = runRemote(client, cmd)
+	if err != nil {
+		return fmt.Errorf("installing uploaded script: %w: %s", err, out)
+	}
+
+	if !strings.Contains(string(out), "UPLOAD_OK") {
+		return fmt.Errorf("upload verification failed: %s", out)
+	}
+
+	return nil
+}
+
+func startWifiApply(
+	client *ssh.Client,
+	ssid, password, remoteLog string,
+) error {
+	ssidB64 := base64.StdEncoding.EncodeToString([]byte(ssid))
+	passB64 := base64.StdEncoding.EncodeToString([]byte(password))
+
+	creds := "/data/local/tmp/orbitx-wifi-credentials"
+	pidFile := "/data/local/tmp/orbitx-wifi-worker.pid"
+
+	cmd := "umask 077; " +
+
+		// Remove previous Wi-Fi setup logs.
+		"/system/bin/busybox rm -f " +
+		remoteLogDir + "/orbitx-wifi-on-*.log && " +
+
+		// Decode Wi-Fi credentials.
+		"s=$(/system/bin/busybox printf '%s' '" + ssidB64 +
+		"' | /system/bin/busybox base64 -d) && " +
+		"p=$(/system/bin/busybox printf '%s' '" + passB64 +
+		"' | /system/bin/busybox base64 -d) && " +
+
+		// Write credentials.
+		"/system/bin/busybox printf '%s\\n%s\\n' \"$s\" \"$p\" > " +
+		shellQuote(creds) + " && " +
+		"chmod 600 " + shellQuote(creds) + " && " +
+
+		// Create the new log file.
+		": > " + shellQuote(remoteLog) + " && " +
+		"chown 0:2000 " + shellQuote(remoteLog) + " && " +
+		"chmod 640 " + shellQuote(remoteLog) + " && " +
+
+		// Start Wi-Fi setup in background.
+		"( /system/bin/busybox nohup /system/bin/sh " +
+		shellQuote(remoteWifiCli) + " --apply " +
+		shellQuote(creds) + " " +
+		shellQuote(remoteLog) +
+		" </dev/null >> " + shellQuote(remoteLog) +
+		" 2>&1 & echo $! > " + shellQuote(pidFile) + " ) && " +
+
+		// Verify worker launch.
+		"sleep 1 && " +
+		"pid=$(/system/bin/busybox cat " + shellQuote(pidFile) + ") && " +
+		"if [ -n \"$pid\" ] && /system/bin/busybox kill -0 \"$pid\" 2>/dev/null; " +
+		"then echo APPLY_OK; " +
+		"else echo APPLY_FAILED; " +
+		"/system/bin/busybox cat " + shellQuote(remoteLog) + "; exit 1; fi"
+
+	out, err := runRemote(client, cmd)
+
+	if err != nil {
+		if isDisconnectErr(err) {
+			return err
+		}
+		return fmt.Errorf("%w: %s", err, out)
+	}
+
+	if !strings.Contains(string(out), "APPLY_OK") {
+		return fmt.Errorf("Wi-Fi worker launch not confirmed: %s", out)
+	}
+
+	return nil
 }

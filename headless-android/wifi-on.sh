@@ -114,7 +114,7 @@ scan_wifi() {
         return "$scan_status"
     fi
 
-    printf '%s\n' "$scan_output" | grep -E 'Cell [0-9]+|Quality=|Encryption key:|ESSID:' ||
+    busybox printf '%s\n' "$scan_output" | grep -E 'Cell [0-9]+|Quality=|Encryption key:|ESSID:' ||
         echo "No visible Wi-Fi networks found."
 }
 
@@ -126,13 +126,13 @@ read_tty_value() {
         return 1
     }
 
-    printf '%s' "$prompt" >/dev/tty
+    busybox printf '%s' "$prompt" >/dev/tty
     if [ "$hidden" = "true" ]; then
         stty -echo </dev/tty || return 1
         IFS= read -r REPLY </dev/tty
         read_status=$?
         stty echo </dev/tty || return 1
-        printf '\n' >/dev/tty
+        busybox printf '\n' >/dev/tty
     else
         IFS= read -r REPLY </dev/tty
         read_status=$?
@@ -300,7 +300,7 @@ check_timeout_support || exit 1
 
 # Escape values for wpa_supplicant's quoted configuration syntax.
 escape_config() {
-    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+    busybox printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 
 SSID_ESC=$(escape_config "$SSID")
@@ -476,7 +476,7 @@ while [ "$elapsed" -lt 10 ]; do
     else
         interface_status="$(ifconfig wlan0 2>&1)"
     fi
-    if printf '%s\n' "$interface_status" |
+    if busybox printf '%s\n' "$interface_status" |
         grep -E 'inet (addr:)?[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' |
         grep -vq '0\.0\.0\.0'; then
         has_ipv4=true
@@ -485,7 +485,7 @@ while [ "$elapsed" -lt 10 ]; do
     sleep 1
     elapsed=$((elapsed + 1))
 done
-printf '%s\n' "$interface_status"
+busybox printf '%s\n' "$interface_status"
 if [ "$has_ipv4" != "true" ]; then
     fail "Wi-Fi did not receive an IPv4 address within 10 seconds."
 fi
