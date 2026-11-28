@@ -157,3 +157,109 @@ OrbitXHeadlessBoot OrbitXGo`.
 
 The optional standalone Go CLI remains available, but it requires root and
 kernel TUN support; the `VpnService` APK is preferred.
+
+## `wifi-connect` — cross-platform Wi-Fi switch CLI
+
+`cmd/wifi-connect` is a small Go program that connects over SSH to the dongle
+(`root@192.168.100.1:2222`) and switches `wlan0` from hotspot to Wi-Fi client
+mode — without ADB. It reads `ORBITX_WIFI_SSID` and `ORBITX_WIFI_PASSWORD`
+from the config files automatically, so you do not need to type them every
+time.
+
+The binary works from **Windows**, **Linux**, **macOS**, **Termux (Android)**,
+and any platform that has a Go toolchain or can run a pre-built binary. It
+embeds `wifi-on.sh` at compile time, so the shell on the dongle is the only
+runtime dependency.
+
+### Build
+
+```bash
+# From the repository root (requires Go 1.21+)
+cd headless-android
+
+# Windows (PowerShell)
+go build -o ..\build\wifi-connect.exe .\cmd\wifi-connect
+
+# Linux / macOS (native)
+go build -o ../build/wifi-connect ./cmd/wifi-connect
+```
+
+#### Cross-compile for every target in one go
+
+```powershell
+# PowerShell (Windows host)
+$targets = @(
+    @("windows", "amd64",  ".exe"),
+    @("linux",   "amd64",  ""),
+    @("linux",   "arm64",  "-arm64"),
+    @("linux",   "arm",    "-arm"),      # Termux on 32-bit ARM
+    @("darwin",  "amd64",  "-mac-x86"),
+    @("darwin",  "arm64",  "-mac-arm64")
+)
+foreach ($t in $targets) {
+    $env:GOOS = $t[0]; $env:GOARCH = $t[1]
+    go build -o "..\build\wifi-connect$($t[2])" .\cmd\wifi-connect
+}
+Remove-Item Env:\GOOS, Env:\GOARCH
+```
+
+```bash
+# Bash / Termux (Linux or macOS host)
+for target in \
+    "linux/amd64:" "linux/arm64:-arm64" "linux/arm:-arm" \
+    "darwin/amd64:-mac-x86" "darwin/arm64:-mac-arm64" \
+    "windows/amd64:.exe"; do
+  os="${target%%/*}"; rest="${target#*/}"
+  arch="${rest%%:*}"; suf="${rest#*:}"
+  GOOS="$os" GOARCH="$arch" go build -o "../build/wifi-connect${suf}" ./cmd/wifi-connect
+done
+```
+
+### Usage
+
+```text
+wifi-connect [flags]
+
+Flags:
+  -host        string  Dongle SSH host  (default: 192.168.100.1 or $ORBITX_SSH_HOST)
+  -port        int     Dongle SSH port  (default: 2222             or $ORBITX_SSH_PORT)
+  -user        string  SSH user         (default: root             or $ORBITX_SSH_USER)
+  -ssh-pass    string  SSH password     (default: prompted         or $ORBITX_SSH_PASSWORD)
+  -ssid        string  Target SSID      (default: ORBITX_WIFI_SSID from config / env)
+  -password    string  Wi-Fi password   (default: ORBITX_WIFI_PASSWORD from config / env)
+  -config-dir  string  Dir containing orbitx.config.sh / orbitx.local.config.sh
+```
+
+The binary looks for `orbitx.config.sh` and `orbitx.local.config.sh` in the
+current directory and in `wireguard-go/` relative to the current directory (or
+the binary's directory) so you can run it from anywhere in the repository tree
+without extra flags.
+
+**Examples:**
+
+```bash
+# From the repository root (auto-reads wireguard-go/orbitx.local.config.sh)
+./build/wifi-connect -ssh-pass admin123
+
+# Explicit SSID/password (Termux — no config file available)
+./wifi-connect -host 192.168.100.1 -port 2222 -ssh-pass admin123 \
+  -ssid "JioFiber-ys3XP" -password "mysecret"
+
+# Environment variables (CI or scripting)
+export ORBITX_SSH_PASSWORD=admin123
+export ORBITX_WIFI_SSID=JioFiber-ys3XP
+export ORBITX_WIFI_PASSWORD=mysecret
+./wifi-connect
+```
+
+### How it works
+
+1. Connects to the dongle via SSH (password or keyboard-interactive auth).
+2. Uploads the embedded `wifi-on.sh` via base64 chunks (avoids SFTP / `cat`
+   stdin limitations on Android 4.4's BusyBox SSH server).
+3. Passes `ORBITX_WIFI_SSID` and `ORBITX_WIFI_PASSWORD` via base64 into a
+   `nohup` background worker on the dongle so setup continues even after the
+   hotspot shuts down and the SSH session drops.
+4. Exits immediately after launching the background worker. `wifi-on.sh` logs
+   to `/data/local/tmp/orbitx-wifi-on-<run-id>.log` on the dongle.
+
