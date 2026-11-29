@@ -99,6 +99,10 @@ func expiredRetransmitHandshake(peer *Peer) {
 		peer.timers.handshakeAttempts.Add(1)
 		peer.device.log.Verbosef("%s - Handshake did not complete after %d seconds, retrying (try %d)", peer, int(RekeyTimeout.Seconds()), peer.timers.handshakeAttempts.Load()+1)
 
+		if peer.device.OnHandshakeRetry != nil {
+			peer.device.OnHandshakeRetry()
+		}
+
 		/* We clear the endpoint address src address, in case this is the cause of trouble. */
 		peer.markEndpointSrcForClearing()
 

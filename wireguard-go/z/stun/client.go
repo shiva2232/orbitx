@@ -163,18 +163,13 @@ func (c *StunClient) Start(conn *net.UDPConn, host string, port int, callback fu
 }
 
 func (c *StunClient) StartShared(sendRequest func([]byte) error, callback func(net.IP, int, bool)) error {
-	addr, err := net.ResolveUDPAddr("udp", "stun.l.google.com:19302")
-	if err != nil {
-		return err
-	}
-
 	c.mu.Lock()
 	c.sendRequestFunc = sendRequest
 	c.onEndpointChanged = callback
 	c.stopChan = make(chan struct{})
 	c.mu.Unlock()
 
-	err = c.sendBindingRequestShared(addr)
+	err := c.sendBindingRequestShared()
 	if err != nil {
 		return err
 	}
@@ -185,7 +180,7 @@ func (c *StunClient) StartShared(sendRequest func([]byte) error, callback func(n
 		for {
 			select {
 			case <-ticker.C:
-				c.sendBindingRequestShared(addr)
+				c.sendBindingRequestShared()
 			case <-c.stopChan:
 				return
 			}
@@ -195,7 +190,7 @@ func (c *StunClient) StartShared(sendRequest func([]byte) error, callback func(n
 	return nil
 }
 
-func (c *StunClient) sendBindingRequestShared(addr *net.UDPAddr) error {
+func (c *StunClient) sendBindingRequestShared() error {
 	tid := make([]byte, 12)
 	if _, err := rand.Read(tid); err != nil {
 		return err
@@ -214,6 +209,10 @@ func (c *StunClient) sendBindingRequestShared(addr *net.UDPAddr) error {
 		return sendFunc(buf)
 	}
 	return errors.New("no send function configured")
+}
+
+func (c *StunClient) Refresh() error {
+	return c.sendBindingRequestShared()
 }
 
 func (c *StunClient) ProcessPacket(buf []byte) {

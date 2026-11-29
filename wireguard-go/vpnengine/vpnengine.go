@@ -100,6 +100,9 @@ func Start(tunFd int) string {
 	}
 
 	wgDev := device.NewDevice(tunDev, bind, logger)
+	wgDev.OnHandshakeRetry = func() {
+		go ku.RefreshAfterHandshakeRetry()
+	}
 	err = wgDev.Up()
 	if err != nil {
 		wgDev.Close()

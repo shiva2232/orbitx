@@ -9,7 +9,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"runtime"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -37,6 +39,12 @@ type QueueInboundElementsContainer struct {
 	sync.Mutex
 	elems []*QueueInboundElement
 }
+
+const (
+	// Windows reports ICMP responses using Winsock error numbers.
+	windowsUDPConnectionReset   syscall.Errno = 10054
+	windowsUDPConnectionRefused syscall.Errno = 10061
+)
 
 // clearPointers clears elem fields that contain pointers.
 // This makes the garbage collector's life easier and
@@ -113,6 +121,11 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
 				return
 			}
 			device.log.Verbosef("Failed to receive %s packet: %v", recvName, err)
+			if isTransientReceiveError(err) {
+				deathSpiral = 0
+				time.Sleep(time.Second / 3)
+				continue
+			}
 			if neterr, ok := err.(net.Error); ok && !neterr.Temporary() {
 				return
 			}
@@ -267,6 +280,18 @@ func (device *Device) RoutineDecryption(id int) {
 		}
 		elemsContainer.Unlock()
 	}
+}
+
+func isTransientReceiveError(err error) bool {
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		var errno syscall.Errno
+		return errors.As(err, &errno) &&
+			(errno == windowsUDPConnectionReset || errno == windowsUDPConnectionRefused)
+	}
+	return false
 }
 
 /* Handles incoming packets related to handshake

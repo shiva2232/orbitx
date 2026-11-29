@@ -89,6 +89,9 @@ func main() {
 
 	logger := device.NewLogger(device.LogLevelVerbose, "ORBITX: ")
 	wgDevice := device.NewDevice(tunDevice, bind, logger)
+	wgDevice.OnHandshakeRetry = func() {
+		go keys.RefreshAfterHandshakeRetry()
+	}
 	var restartOnce sync.Once
 	wgDevice.UnknownPacketHandler = func(_ conn.Endpoint) {
 		restartOnce.Do(func() {

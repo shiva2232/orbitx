@@ -90,6 +90,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -103,6 +104,7 @@ import (
 	"golang.org/x/crypto/curve25519"
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
+	"golang.zx2c4.com/wireguard/peerendpoint"
 	"golang.zx2c4.com/wireguard/tun"
 )
 
@@ -264,6 +266,12 @@ func StartEngine(cpair *C.char, crole *C.char, csecret *C.char) C.int {
 		},
 	}
 	wgDev := device.NewDevice(tunDev, bind, logger)
+	wgDev.OnHandshakeRetry = func() {
+		select {
+		case forceStunCh <- struct{}{}:
+		default:
+		}
+	}
 	var restartOnce sync.Once
 	wgDev.UnknownPacketHandler = func(_ conn.Endpoint) {
 		restartOnce.Do(func() {
@@ -532,57 +540,63 @@ func listenPeerEndpoint(ctx context.Context, hash, peerRole string) {
 		})
 		log.Printf("[vpnengine] Peer directory stream connected; waiting for %s endpoint", peerRole)
 
-		reader := bufio.NewReader(resp.Body)
-		for {
-			line, err := reader.ReadString('\n')
-			if err != nil {
-				if ctx.Err() == nil {
-					reportFailure(fmt.Errorf("peer directory stream ended: %v", err))
-				}
-				break
-			}
-			line = strings.TrimSpace(line)
-			if strings.HasPrefix(line, "data: ") {
-				data := strings.TrimPrefix(line, "data: ")
-				if data == "null" || data == "{}" {
-					continue
-				}
-				var event map[string]interface{}
-				if err := json.Unmarshal([]byte(data), &event); err != nil {
-					log.Printf("[vpnengine] Ignoring malformed peer directory event: %v", err)
-					continue
-				}
+		streamErr := peerendpoint.ReadStreamWithIdleTimeout(
+			ctx,
+			resp.Body,
+			peerendpoint.FirebaseStreamIdleTimeout,
+			func(stream io.Reader) error {
+				reader := bufio.NewReader(stream)
+				for {
+					line, err := reader.ReadString('\n')
+					if err != nil {
+						return err
+					}
+					line = strings.TrimSpace(line)
+					if strings.HasPrefix(line, "data: ") {
+						data := strings.TrimPrefix(line, "data: ")
+						if data == "null" || data == "{}" {
+							continue
+						}
+						mu.Lock()
+						oldIP, _ := status["peerIp"].(string)
+						oldPort, _ := status["peerPort"].(int)
+						oldKey, _ := status["peerPublicKey"].(string)
+						previous := peerendpoint.Endpoint{
+							PublicIP:   oldIP,
+							PublicPort: oldPort,
+							PublicKey:  oldKey,
+						}
+						mu.Unlock()
+						endpoint, ok, err := peerendpoint.ApplyFirebaseEvent([]byte(data), previous)
+						if err != nil {
+							log.Printf("[vpnengine] Ignoring malformed peer directory event: %v", err)
+							continue
+						}
+						if !ok {
+							continue
+						}
 
-				target := event
-				if d, ok := event["data"].(map[string]interface{}); ok {
-					target = d
-				}
-
-				ip, _ := target["publicIp"].(string)
-				port, _ := target["publicPort"].(float64)
-				pubKey, _ := target["wireguardPublicKey"].(string)
-
-				if pubKey != "" && ip != "" && ip != "0.0.0.0" && port > 0 {
-					mu.Lock()
-					oldIP, _ := status["peerIp"].(string)
-					oldPort, _ := status["peerPort"].(int)
-					oldKey, _ := status["peerPublicKey"].(string)
-					status["peerIp"] = ip
-					status["peerPort"] = int(port)
-					status["peerPublicKey"] = pubKey
-					status["peerEndpointReady"] = true
-					status["stage"] = "peer_endpoint_received"
-					status["lastError"] = ""
-					mu.Unlock()
-					if oldIP != ip || oldPort != int(port) || oldKey != pubKey {
-						log.Printf("[vpnengine] Peer endpoint changed: %s:%d", ip, int(port))
-						select {
-						case peerUpdateCh <- struct{}{}:
-						default:
+						mu.Lock()
+						status["peerIp"] = endpoint.PublicIP
+						status["peerPort"] = endpoint.PublicPort
+						status["peerPublicKey"] = endpoint.PublicKey
+						status["peerEndpointReady"] = true
+						status["stage"] = "peer_endpoint_received"
+						status["lastError"] = ""
+						mu.Unlock()
+						if endpoint.ChangedFrom(previous) {
+							log.Printf("[vpnengine] Peer endpoint changed: %s:%d", endpoint.PublicIP, endpoint.PublicPort)
+							select {
+							case peerUpdateCh <- struct{}{}:
+							default:
+							}
 						}
 					}
 				}
-			}
+			},
+		)
+		if streamErr != nil && ctx.Err() == nil {
+			reportFailure(fmt.Errorf("peer directory stream ended: %w", streamErr))
 		}
 		resp.Body.Close()
 		time.Sleep(2 * time.Second)
@@ -694,8 +708,11 @@ func protectedHTTPClient(timeout time.Duration) *http.Client {
 		},
 	}
 	return &http.Client{
-		Timeout:   timeout,
-		Transport: &http.Transport{DialContext: dialer.DialContext},
+		Timeout: timeout,
+		Transport: &http.Transport{
+			DialContext:           dialer.DialContext,
+			ResponseHeaderTimeout: peerendpoint.FirebaseResponseHeaderTimeout,
+		},
 	}
 }
 

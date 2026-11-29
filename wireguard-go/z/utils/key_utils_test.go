@@ -4,9 +4,12 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	firebase "firebase.google.com/go/v4"
 	"golang.zx2c4.com/wireguard/z/models"
 )
 
@@ -94,5 +97,51 @@ func TestUpdatePeerReappliesConfigWhenEndpointChanges(t *testing.T) {
 				t.Fatalf("applied config has wrong endpoint:\n%s", appliedConfig)
 			}
 		})
+	}
+}
+
+func TestRefreshPeerEndpointAfterHandshakeRetry(t *testing.T) {
+	peerKeyBytes := make([]byte, 32)
+	peerKeyBytes[0] = 1
+	peerKey := base64.StdEncoding.EncodeToString(peerKeyBytes)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/pairings/test/master.json") {
+			t.Errorf("Firebase path = %q, want suffix %q", r.URL.Path, "/pairings/test/master.json")
+		}
+		_, _ = io.WriteString(w, `{"publicIp":"203.0.113.25","publicPort":53000,"wireguardPublicKey":"`+peerKey+`"}`)
+	}))
+	defer server.Close()
+
+	emulatorHost := strings.TrimPrefix(server.URL, "http://")
+	emulatorHost = strings.Replace(emulatorHost, "127.0.0.1", "localhost", 1) + "/?ns=test"
+	t.Setenv("FIREBASE_DATABASE_EMULATOR_HOST", emulatorHost)
+	ctx := t.Context()
+	app, err := firebase.NewApp(ctx, &firebase.Config{DatabaseURL: "https://test.firebaseio.com"})
+	if err != nil {
+		t.Fatalf("initialize Firebase client: %v", err)
+	}
+	dbClient, err := app.Database(ctx)
+	if err != nil {
+		t.Fatalf("initialize Firebase database client: %v", err)
+	}
+
+	var appliedConfig string
+	keyUtils := &KeyUtils{
+		db:         dbClient,
+		uuid:       "test",
+		privateKey: base64.StdEncoding.EncodeToString(make([]byte, 32)),
+		peer:       &models.SignalingPeer{PublicIP: "198.51.100.10", PublicPort: 42000, WireguardPublicKey: peerKey},
+		current:    &models.SignalingPeer{PublicIP: "198.51.100.20", PublicPort: 43000},
+		OnStartVPN: func(config string) { appliedConfig = config },
+	}
+
+	keyUtils.RefreshPeerEndpoint()
+
+	if !strings.Contains(appliedConfig, "endpoint=203.0.113.25:53000\n") {
+		t.Fatalf("Firebase refresh did not apply the current peer endpoint:\n%s", appliedConfig)
+	}
+	if keyUtils.peer.PublicIP != "203.0.113.25" || keyUtils.peer.PublicPort != 53000 {
+		t.Fatalf("cached peer endpoint = %s:%d, want 203.0.113.25:53000",
+			keyUtils.peer.PublicIP, keyUtils.peer.PublicPort)
 	}
 }

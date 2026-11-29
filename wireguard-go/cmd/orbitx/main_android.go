@@ -130,6 +130,9 @@ func runAndroidVPN(isHost bool, pidFile string) error {
 	}
 	logger := device.NewLogger(device.LogLevelVerbose, "ORBITX: ")
 	wgDevice := device.NewDevice(tunDevice, bind, logger)
+	wgDevice.OnHandshakeRetry = func() {
+		go keys.RefreshAfterHandshakeRetry()
+	}
 	if err := wgDevice.Up(); err != nil {
 		return fmt.Errorf("start WireGuard device: %w", err)
 	}

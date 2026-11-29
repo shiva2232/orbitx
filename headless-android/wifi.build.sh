@@ -1,0 +1,1 @@
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o wifi cmd/wifi-connect/main.go
