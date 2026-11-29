@@ -91,10 +91,6 @@ type Device struct {
 	log      *Logger
 	// UnknownPacketHandler is called after an invalid UDP packet is logged.
 	UnknownPacketHandler func(conn.Endpoint)
-	// OnHandshakeRetry is called before each handshake retransmission.
-	OnHandshakeRetry func()
-	// HandshakeInitiationAllowed can prevent this device from initiating handshakes.
-	HandshakeInitiationAllowed func() bool
 }
 
 // deviceState represents the state of a Device.

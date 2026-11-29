@@ -100,15 +100,6 @@ func Start(tunFd int) string {
 	}
 
 	wgDev := device.NewDevice(tunDev, bind, logger)
-	wgDev.HandshakeInitiationAllowed = func() bool {
-		mu.Lock()
-		isHost := isHostState
-		mu.Unlock()
-		return isHost
-	}
-	wgDev.OnHandshakeRetry = func() {
-		go ku.RefreshAfterHandshakeRetry()
-	}
 	err = wgDev.Up()
 	if err != nil {
 		wgDev.Close()
@@ -116,31 +107,18 @@ func Start(tunFd int) string {
 		return fmt.Sprintf("failed to bring up device: %v", err)
 	}
 
-	ku.OnStartVPN = func(config string) error {
+	ku.OnStartVPN = func(config string) {
 		mu.Lock()
 		dev := wgDevice
 		mu.Unlock()
-		if dev == nil {
-			return fmt.Errorf("WireGuard device is unavailable")
+		if dev != nil {
+			err := dev.IpcSet(config)
+			if err != nil {
+				fmt.Printf("[vpnengine] Error applying WireGuard configuration: %v\n", err)
+			} else {
+				fmt.Println("[vpnengine] Successfully applied WireGuard configuration update")
+			}
 		}
-		if err := dev.IpcSet(config); err != nil {
-			return fmt.Errorf("apply WireGuard configuration: %w", err)
-		}
-		fmt.Println("[vpnengine] Successfully applied WireGuard configuration update")
-		return nil
-	}
-	ku.OnPeerEndpointChanged = func(publicKey [32]byte) error {
-		mu.Lock()
-		dev := wgDevice
-		mu.Unlock()
-		if dev == nil {
-			return fmt.Errorf("WireGuard device is unavailable")
-		}
-		peer := dev.LookupPeer(device.NoisePublicKey(publicKey))
-		if peer == nil {
-			return fmt.Errorf("updated peer is not configured")
-		}
-		return peer.SendHandshakeInitiationNow()
 	}
 
 	stunAddr, err := net.ResolveUDPAddr("udp", "stun.l.google.com:19302")

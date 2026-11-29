@@ -96,11 +96,6 @@ func (peer *Peer) SendKeepalive() {
 }
 
 func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
-	if peer.device.HandshakeInitiationAllowed != nil && !peer.device.HandshakeInitiationAllowed() {
-		peer.device.log.Verbosef("%v - Handshake initiation suppressed by policy", peer)
-		return nil
-	}
-
 	if !isRetry {
 		peer.timers.handshakeAttempts.Store(0)
 	}
@@ -142,17 +137,6 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 	peer.timersHandshakeInitiated()
 
 	return err
-}
-
-func (peer *Peer) SendHandshakeInitiationNow() error {
-	if peer.device.HandshakeInitiationAllowed != nil && !peer.device.HandshakeInitiationAllowed() {
-		peer.device.log.Verbosef("%v - Handshake initiation suppressed by policy", peer)
-		return nil
-	}
-	peer.handshake.mutex.Lock()
-	peer.handshake.lastSentHandshake = time.Time{}
-	peer.handshake.mutex.Unlock()
-	return peer.SendHandshakeInitiation(false)
 }
 
 func (peer *Peer) SendHandshakeResponse() error {

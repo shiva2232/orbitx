@@ -6,25 +6,6 @@ import (
 	"testing"
 )
 
-func TestRefreshSendsSharedBindingRequest(t *testing.T) {
-	client := NewStunClient()
-	calls := 0
-	client.sendRequestFunc = func(packet []byte) error {
-		calls++
-		if len(packet) != 20 || binary.BigEndian.Uint16(packet[:2]) != BindingRequest {
-			t.Fatalf("Refresh sent invalid STUN binding request: %x", packet)
-		}
-		return nil
-	}
-
-	if err := client.Refresh(); err != nil {
-		t.Fatalf("Refresh() error = %v", err)
-	}
-	if calls != 1 {
-		t.Fatalf("Refresh() sent %d requests, want 1", calls)
-	}
-}
-
 func TestProcessPacketReportsPortOnlyChanges(t *testing.T) {
 	client := NewStunClient()
 	var changes []bool

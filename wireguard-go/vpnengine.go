@@ -90,7 +90,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/http"
@@ -104,7 +103,6 @@ import (
 	"golang.org/x/crypto/curve25519"
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
-	"golang.zx2c4.com/wireguard/peerendpoint"
 	"golang.zx2c4.com/wireguard/tun"
 )
 
@@ -266,15 +264,6 @@ func StartEngine(cpair *C.char, crole *C.char, csecret *C.char) C.int {
 		},
 	}
 	wgDev := device.NewDevice(tunDev, bind, logger)
-	wgDev.HandshakeInitiationAllowed = func() bool {
-		return normalizeRole(role) == "master"
-	}
-	wgDev.OnHandshakeRetry = func() {
-		select {
-		case forceStunCh <- struct{}{}:
-		default:
-		}
-	}
 	var restartOnce sync.Once
 	wgDev.UnknownPacketHandler = func(_ conn.Endpoint) {
 		restartOnce.Do(func() {
@@ -347,7 +336,7 @@ func StartEngine(cpair *C.char, crole *C.char, csecret *C.char) C.int {
 				mu.Unlock()
 
 				if pip != "" && pport > 0 && pubKeyB64 != "" {
-					applyWireGuardConfig(wgDev, pip, pport, pubKeyB64, normalizeRole(role) == "master")
+					applyWireGuardConfig(wgDev, pip, pport, pubKeyB64)
 				}
 			}
 		}
@@ -356,7 +345,7 @@ func StartEngine(cpair *C.char, crole *C.char, csecret *C.char) C.int {
 	return 0
 }
 
-func applyWireGuardConfig(dev *device.Device, ip string, port int, pubKeyB64 string, initiator bool) {
+func applyWireGuardConfig(dev *device.Device, ip string, port int, pubKeyB64 string) {
 	pubKeyBytes, err := base64.StdEncoding.DecodeString(pubKeyB64)
 	if err != nil || len(pubKeyBytes) != 32 {
 		recordError("peer_key", fmt.Errorf("peer public key is not valid base64"), "")
@@ -366,41 +355,13 @@ func applyWireGuardConfig(dev *device.Device, ip string, port int, pubKeyB64 str
 	pubKeyHex := hex.EncodeToString(pubKeyBytes)
 	privKeyHex := hex.EncodeToString(privateKey[:])
 	pskHex := hex.EncodeToString(derivePresharedKey())
-	var publicKey device.NoisePublicKey
-	copy(publicKey[:], pubKeyBytes)
-	peerAlreadyConfigured := dev.LookupPeer(publicKey) != nil
-	replacePeers := ""
-	if !peerAlreadyConfigured {
-		replacePeers = "replace_peers=true\n"
-	}
-	persistentKeepalive := 0
-	if initiator {
-		persistentKeepalive = 15
-	}
 
-	uapi := fmt.Sprintf("private_key=%s\n%spublic_key=%s\npreshared_key=%s\nendpoint=%s:%d\nreplace_allowed_ips=true\nallowed_ip=10.0.0.1/32\nallowed_ip=10.0.0.2/32\npersistent_keepalive_interval=%d\n",
-		privKeyHex, replacePeers, pubKeyHex, pskHex, ip, port, persistentKeepalive)
+	uapi := fmt.Sprintf("private_key=%s\nreplace_peers=true\npublic_key=%s\npreshared_key=%s\nendpoint=%s:%d\nreplace_allowed_ips=true\nallowed_ip=10.0.0.1/32\nallowed_ip=10.0.0.2/32\npersistent_keepalive_interval=15\n",
+		privKeyHex, pubKeyHex, pskHex, ip, port)
 
 	if err := dev.IpcSet(uapi); err != nil {
 		recordError("peer_configure", err, "")
 	} else {
-		peer := dev.LookupPeer(publicKey)
-		if peer == nil {
-			recordError("peer_configure", fmt.Errorf("configured peer is unavailable"), "")
-			return
-		}
-		if initiator {
-			var err error
-			if peerAlreadyConfigured {
-				err = peer.SendHandshakeInitiationNow()
-			} else {
-				err = peer.SendHandshakeInitiation(false)
-			}
-			if err != nil {
-				recordError("peer_handshake", err, "")
-				return
-			}
-		}
 		updateStatus(map[string]interface{}{
 			"state":             "CONNECTING",
 			"stage":             "waiting_for_handshake",
@@ -409,11 +370,7 @@ func applyWireGuardConfig(dev *device.Device, ip string, port int, pubKeyB64 str
 			"peerPort":          port,
 			"lastError":         "",
 		})
-		if initiator {
-			log.Printf("[vpnengine] Applied peer configuration: %s:%d; handshake initiation requested", ip, port)
-		} else {
-			log.Printf("[vpnengine] Applied peer configuration: %s:%d; waiting for master to initiate", ip, port)
-		}
+		log.Printf("[vpnengine] Applied peer configuration: %s:%d; waiting for handshake", ip, port)
 	}
 }
 
@@ -575,66 +532,57 @@ func listenPeerEndpoint(ctx context.Context, hash, peerRole string) {
 		})
 		log.Printf("[vpnengine] Peer directory stream connected; waiting for %s endpoint", peerRole)
 
-		streamErr := peerendpoint.ReadStreamWithIdleTimeout(
-			ctx,
-			resp.Body,
-			peerendpoint.FirebaseStreamIdleTimeout,
-			func(stream io.Reader) error {
-				reader := bufio.NewReader(stream)
-				for {
-					line, err := reader.ReadString('\n')
-					if err != nil {
-						return err
-					}
-					line = strings.TrimSpace(line)
-					if strings.HasPrefix(line, "data: ") {
-						data := strings.TrimPrefix(line, "data: ")
-						if data == "null" || data == "{}" {
-							continue
-						}
-						mu.Lock()
-						oldIP, _ := status["peerIp"].(string)
-						oldPort, _ := status["peerPort"].(int)
-						oldKey, _ := status["peerPublicKey"].(string)
-						previous := peerendpoint.Endpoint{
-							PublicIP:   oldIP,
-							PublicPort: oldPort,
-							PublicKey:  oldKey,
-						}
-						mu.Unlock()
-						endpoint, ok, err := peerendpoint.ApplyFirebaseEvent([]byte(data), previous)
-						if err != nil {
-							log.Printf("[vpnengine] Ignoring malformed peer directory event: %v", err)
-							continue
-						}
-						if !ok {
-							continue
-						}
+		reader := bufio.NewReader(resp.Body)
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				if ctx.Err() == nil {
+					reportFailure(fmt.Errorf("peer directory stream ended: %v", err))
+				}
+				break
+			}
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "data: ") {
+				data := strings.TrimPrefix(line, "data: ")
+				if data == "null" || data == "{}" {
+					continue
+				}
+				var event map[string]interface{}
+				if err := json.Unmarshal([]byte(data), &event); err != nil {
+					log.Printf("[vpnengine] Ignoring malformed peer directory event: %v", err)
+					continue
+				}
 
-						mu.Lock()
-						status["peerIp"] = endpoint.PublicIP
-						status["peerPort"] = endpoint.PublicPort
-						status["peerPublicKey"] = endpoint.PublicKey
-						status["peerEndpointReady"] = true
-						status["stage"] = "peer_endpoint_received"
-						status["lastError"] = ""
-						mu.Unlock()
-						if endpoint.ChangedFrom(previous) {
-							log.Printf("[vpnengine] Firebase peer changed: %s:%d -> %s:%d (public key changed=%t)",
-								previous.PublicIP, previous.PublicPort,
-								endpoint.PublicIP, endpoint.PublicPort,
-								previous.PublicKey != endpoint.PublicKey)
-							select {
-							case peerUpdateCh <- struct{}{}:
-							default:
-							}
+				target := event
+				if d, ok := event["data"].(map[string]interface{}); ok {
+					target = d
+				}
+
+				ip, _ := target["publicIp"].(string)
+				port, _ := target["publicPort"].(float64)
+				pubKey, _ := target["wireguardPublicKey"].(string)
+
+				if pubKey != "" && ip != "" && ip != "0.0.0.0" && port > 0 {
+					mu.Lock()
+					oldIP, _ := status["peerIp"].(string)
+					oldPort, _ := status["peerPort"].(int)
+					oldKey, _ := status["peerPublicKey"].(string)
+					status["peerIp"] = ip
+					status["peerPort"] = int(port)
+					status["peerPublicKey"] = pubKey
+					status["peerEndpointReady"] = true
+					status["stage"] = "peer_endpoint_received"
+					status["lastError"] = ""
+					mu.Unlock()
+					if oldIP != ip || oldPort != int(port) || oldKey != pubKey {
+						log.Printf("[vpnengine] Peer endpoint changed: %s:%d", ip, int(port))
+						select {
+						case peerUpdateCh <- struct{}{}:
+						default:
 						}
 					}
 				}
-			},
-		)
-		if streamErr != nil && ctx.Err() == nil {
-			reportFailure(fmt.Errorf("peer directory stream ended: %w", streamErr))
+			}
 		}
 		resp.Body.Close()
 		time.Sleep(2 * time.Second)
@@ -716,26 +664,6 @@ func updateLocalEndpoint(ctx context.Context, hash, role, ip string, port int, p
 	if previousIP != ip || previousPort != port {
 		log.Printf("[vpnengine] STUN mapped public endpoint %s:%d", ip, port)
 		updateStatus(map[string]interface{}{"localEndpointState": "publishing"})
-		if previousIP != "" && normalizeRole(role) == "master" {
-			mu.Lock()
-			dev := wgDevice
-			peerPublicKey, _ := status["peerPublicKey"].(string)
-			mu.Unlock()
-			if dev != nil && peerPublicKey != "" {
-				peerKeyBytes, err := base64.StdEncoding.DecodeString(peerPublicKey)
-				if err != nil || len(peerKeyBytes) != 32 {
-					recordError("peer_key", fmt.Errorf("peer public key is not valid base64"), "")
-				} else {
-					var peerKey device.NoisePublicKey
-					copy(peerKey[:], peerKeyBytes)
-					if peer := dev.LookupPeer(peerKey); peer != nil {
-						if err := peer.SendHandshakeInitiationNow(); err != nil {
-							recordError("peer_handshake", err, "")
-						}
-					}
-				}
-			}
-		}
 		go func() {
 			writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
@@ -766,11 +694,8 @@ func protectedHTTPClient(timeout time.Duration) *http.Client {
 		},
 	}
 	return &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			DialContext:           dialer.DialContext,
-			ResponseHeaderTimeout: peerendpoint.FirebaseResponseHeaderTimeout,
-		},
+		Timeout:   timeout,
+		Transport: &http.Transport{DialContext: dialer.DialContext},
 	}
 }
 
