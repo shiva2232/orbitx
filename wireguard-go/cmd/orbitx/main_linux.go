@@ -89,6 +89,7 @@ func main() {
 
 	logger := device.NewLogger(device.LogLevelVerbose, "ORBITX: ")
 	wgDevice := device.NewDevice(tunDevice, bind, logger)
+	wgDevice.HandshakeInitiationAllowed = func() bool { return isHost }
 	wgDevice.OnHandshakeRetry = func() {
 		go keys.RefreshAfterHandshakeRetry()
 	}
@@ -106,12 +107,22 @@ func main() {
 	}
 	defer wgDevice.Close()
 
-	keys.OnStartVPN = func(config string) {
+	keys.OnStartVPN = func(config string) error {
 		if err := wgDevice.IpcSet(config); err != nil {
-			fmt.Fprintf(os.Stderr, "orbitx: apply WireGuard configuration: %v\n", err)
-			return
+			return fmt.Errorf("apply WireGuard configuration: %w", err)
 		}
 		fmt.Println("orbitx: WireGuard configuration updated")
+		return nil
+	}
+	keys.OnPeerEndpointChanged = func(publicKey [32]byte) error {
+		if !isHost {
+			return nil
+		}
+		peer := wgDevice.LookupPeer(device.NoisePublicKey(publicKey))
+		if peer == nil {
+			return fmt.Errorf("updated peer is not configured")
+		}
+		return peer.SendHandshakeInitiationNow()
 	}
 
 	stunAddr, err := net.ResolveUDPAddr("udp", "stun.l.google.com:19302")

@@ -53,7 +53,8 @@ func GetStun(vpnConfig VpnConfig) {
 
 	KeyUtils := utils.NewKeyUtils(dbClient, databaseURL, vpnConfig.IsHost, vpnConfig.DeviceName, vpnConfig.Uuid, "")
 	KeyUtils.Init()
-	KeyUtils.OnStartVPN = func(str string) {
+	KeyUtils.OnStartVPN = func(str string) error {
 		vpnConfig.Callback(str)
+		return nil
 	}
 }

@@ -36,11 +36,44 @@ func (g *WireGuardConfigGenerator) GenerateWithPresharedKey(
 	persistentKeepalive int,
 	presharedKey string,
 ) string {
+	if persistentKeepalive == 0 {
+		persistentKeepalive = 15
+	}
+	return g.GenerateWithPresharedKeyAndKeepalive(
+		peer, dns, allowedIPs, persistentKeepalive, presharedKey,
+	)
+}
+
+func (g *WireGuardConfigGenerator) GenerateWithPresharedKeyAndKeepalive(
+	peer models.WireGuardPeer,
+	dns string,
+	allowedIPs string,
+	persistentKeepalive int,
+	presharedKey string,
+) string {
+	return g.generate(peer, dns, allowedIPs, persistentKeepalive, presharedKey, true)
+}
+
+func (g *WireGuardConfigGenerator) GeneratePeerUpdateWithPresharedKey(
+	peer models.WireGuardPeer,
+	dns string,
+	allowedIPs string,
+	persistentKeepalive int,
+	presharedKey string,
+) string {
+	return g.generate(peer, dns, allowedIPs, persistentKeepalive, presharedKey, false)
+}
+
+func (g *WireGuardConfigGenerator) generate(
+	peer models.WireGuardPeer,
+	dns string,
+	allowedIPs string,
+	persistentKeepalive int,
+	presharedKey string,
+	replacePeers bool,
+) string {
 	if allowedIPs == "" {
 		allowedIPs = "0.0.0.0/0"
-	}
-	if persistentKeepalive == 0 {
-		persistentKeepalive = 5
 	}
 
 	var sb strings.Builder
@@ -72,7 +105,9 @@ func (g *WireGuardConfigGenerator) GenerateWithPresharedKey(
 	}
 
 	sb.WriteString(fmt.Sprintf("private_key=%s\n", priv))
-	sb.WriteString("replace_peers=true\n")
+	if replacePeers {
+		sb.WriteString("replace_peers=true\n")
+	}
 
 	sb.WriteString(fmt.Sprintf("public_key=%s\n", pub))
 	if presharedKey != "" {
@@ -86,7 +121,7 @@ func (g *WireGuardConfigGenerator) GenerateWithPresharedKey(
 			sb.WriteString(fmt.Sprintf("allowed_ip=%s\n", allowedIP))
 		}
 	}
-	sb.WriteString(fmt.Sprintf("persistent_keepalive_interval=%d\n", 15))
+	sb.WriteString(fmt.Sprintf("persistent_keepalive_interval=%d\n", persistentKeepalive))
 	return sb.String()
 }
 
