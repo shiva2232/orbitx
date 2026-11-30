@@ -402,92 +402,194 @@ fi
 sleep 1
 ifconfig wlan0 up || fail "Could not bring wlan0 up after starting wpa_supplicant."
 
+# Association must be stable; a single LOWER_UP sample is not sufficient on
+# this Qualcomm driver. Prefer the supplicant state when wpa_cli is available.
+echo "Waiting for stable Wi-Fi association (up to 45 seconds)..."
+associated=false
 if command -v wpa_cli >/dev/null 2>&1; then
-    echo "Waiting up to 15 seconds for Wi-Fi authentication..."
-    associated=false
+    completed_samples=0
     elapsed=0
-    while [ "$elapsed" -lt 15 ]; do
-        supplicant_status="$(run_with_timeout 2 wpa_cli -p "$SOCKETS" -i wlan0 status 2>&1)"
+    while [ "$elapsed" -lt 45 ]; do
+        supplicant_status="$(run_with_timeout 3 wpa_cli -p "$SOCKETS" -i wlan0 status 2>&1)"
         case "$supplicant_status" in
             *"wpa_state=COMPLETED"*)
-                associated=true
-                break
-                ;;
-        esac
-        sleep 1
-        elapsed=$((elapsed + 3))
-    done
-    if [ "$associated" != "true" ]; then
-        echo "$supplicant_status"
-        fail "Wi-Fi authentication did not complete within 15 seconds; check SSID and password."
-    fi
-else
-    echo "wpa_cli is unavailable; waiting up to 15 seconds for wlan0 link (LOWER_UP)..."
-    associated=false
-    elapsed=0
-    while [ "$elapsed" -lt 15 ]; do
-        link_status="$(ip link show wlan0 2>&1)"
-        case "$link_status" in
-            *LOWER_UP*)
-                associated=true
-                break
-                ;;
-            *"<"*UP*">"*)
+                completed_samples=$((completed_samples + 1))
                 ;;
             *)
-                ifconfig wlan0 up >/dev/null 2>&1
+                completed_samples=0
                 ;;
         esac
+        if [ "$completed_samples" -ge 3 ]; then
+            associated=true
+            break
+        fi
         sleep 1
         elapsed=$((elapsed + 1))
     done
-    if [ "$associated" != "true" ]; then
-        echo "$link_status"
-        fail "Wi-Fi link did not come up within 15 seconds; check SSID and password."
-    fi
+else
+    echo "wpa_cli unavailable; checking carrier stability instead."
+    stable_samples=0
+    elapsed=0
+    while [ "$elapsed" -lt 45 ]; do
+        if command -v ip >/dev/null 2>&1; then
+            link_status="$(ip link show wlan0 2>&1)"
+        else
+            link_status="$(ifconfig wlan0 2>&1)"
+        fi
+
+        case "$link_status" in
+            *LOWER_UP*)
+                stable_samples=$((stable_samples + 1))
+                ;;
+            *)
+                stable_samples=0
+                if ! echo "$link_status" | grep -q '<[^>]*UP'; then
+                    ifconfig wlan0 up >/dev/null 2>&1
+                fi
+                ;;
+        esac
+
+        # If wireless-tools is present, reject an explicitly unassociated AP.
+        # Some Android builds do not include iwconfig, so carrier stability
+        # remains the fallback on those builds.
+        if [ "$stable_samples" -gt 0 ] && command -v iwconfig >/dev/null 2>&1; then
+            wireless_status="$(iwconfig wlan0 2>&1)"
+            case "$wireless_status" in
+                *"Not-Associated"*|*"Access Point: 00:00:00:00:00:00"*)
+                    stable_samples=0
+                    ;;
+            esac
+        fi
+
+        if [ "$stable_samples" -ge 5 ]; then
+            associated=true
+            break
+        fi
+        sleep 1
+        elapsed=$((elapsed + 1))
+    done
 fi
 
-echo "[5/5] Requesting DHCP..."
+if [ "$associated" != "true" ]; then
+    echo "Last supplicant/link status:"
+    if [ -n "${supplicant_status:-}" ]; then
+        echo "$supplicant_status"
+    fi
+    if [ -n "${link_status:-}" ]; then
+        echo "$link_status"
+    fi
+    fail "Wi-Fi association did not become stable within 45 seconds; check SSID, password, and signal."
+fi
 
+# Give the firmware/driver a short settling period after association.
+sleep 3
+
+get_wlan_status() {
+    if command -v ip >/dev/null 2>&1; then
+        ip addr show wlan0 2>&1
+    else
+        ifconfig wlan0 2>&1
+    fi
+}
+
+has_wlan_ipv4() {
+    echo "$1" | grep -E 'inet (addr:)?[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | grep -vq '0\.0\.0\.0'
+}
+
+wait_for_wlan_ipv4() {
+    wait_seconds="$1"
+    elapsed=0
+    while [ "$elapsed" -lt "$wait_seconds" ]; do
+        current_status="$(get_wlan_status)"
+        if has_wlan_ipv4 "$current_status"; then
+            return 0
+        fi
+        sleep 1
+        elapsed=$((elapsed + 1))
+    done
+    return 1
+}
+
+echo "[5/5] Requesting DHCP with link checks and recovery..."
 ifconfig wlan0 up || fail "Could not keep wlan0 up before DHCP."
-if [ -x /system/bin/dhcpcd ]; then
-    run_with_timeout 25 /system/bin/dhcpcd -AKL wlan0
-elif command -v netcfg >/dev/null 2>&1; then
-    run_with_timeout 25 netcfg wlan0 dhcp
-else
+
+if [ ! -x /system/bin/dhcpcd ] && ! command -v netcfg >/dev/null 2>&1; then
     fail "Neither /system/bin/dhcpcd nor netcfg is available."
 fi
-dhcp_status=$?
 
-if [ "$dhcp_status" -ne 0 ]; then
-    case "$dhcp_status" in
-        124|137|143) fail "DHCP exceeded the 25-second timeout." ;;
-        *) fail "DHCP setup failed with exit code $dhcp_status." ;;
-    esac
+dhcp_success=false
+dhcp_attempt=1
+max_dhcp_attempts=4
+while [ "$dhcp_attempt" -le "$max_dhcp_attempts" ]; do
+    echo "DHCP attempt $dhcp_attempt/$max_dhcp_attempts..."
+
+    # Do not ask DHCP to transmit while the driver reports carrier down.
+    link_ready=false
+    stable_samples=0
+    link_wait=0
+    while [ "$link_wait" -lt 15 ]; do
+        if command -v ip >/dev/null 2>&1; then
+            link_status="$(ip link show wlan0 2>&1)"
+        else
+            link_status="$(ifconfig wlan0 2>&1)"
+        fi
+        case "$link_status" in
+            *LOWER_UP*) stable_samples=$((stable_samples + 1)) ;;
+            *) stable_samples=0 ;;
+        esac
+        if [ "$stable_samples" -ge 3 ]; then
+            link_ready=true
+            break
+        fi
+        sleep 1
+        link_wait=$((link_wait + 1))
+    done
+
+    if [ "$link_ready" != "true" ]; then
+        echo "Wi-Fi carrier is down; waiting before DHCP retry."
+    else
+        if [ -x /system/bin/dhcpcd ]; then
+            run_with_timeout 35 /system/bin/dhcpcd -AKL wlan0
+            dhcp_status=$?
+        else
+            run_with_timeout 35 netcfg wlan0 dhcp
+            dhcp_status=$?
+        fi
+
+        if [ "$dhcp_status" -eq 0 ] && wait_for_wlan_ipv4 15; then
+            dhcp_success=true
+            break
+        fi
+        echo "DHCP attempt $dhcp_attempt did not obtain an IPv4 address (exit=$dhcp_status)."
+        current_status="$(get_wlan_status)"
+        echo "$current_status"
+    fi
+
+    if [ "$dhcp_attempt" -lt "$max_dhcp_attempts" ]; then
+        # Stop only the wlan0 DHCP client before retrying; leave RNDIS alone.
+        if [ -x /system/bin/dhcpcd ]; then
+            /system/bin/dhcpcd -k wlan0 >/dev/null 2>&1 || true
+        fi
+        rm -f /data/misc/dhcp/dhcpcd-wlan0.pid
+        ifconfig wlan0 up >/dev/null 2>&1
+        retry_delay=$((dhcp_attempt * 2))
+        echo "Retrying DHCP in ${retry_delay}s..."
+        sleep "$retry_delay"
+    fi
+    dhcp_attempt=$((dhcp_attempt + 1))
+done
+
+if [ "$dhcp_success" != "true" ]; then
+    fail "DHCP failed after $max_dhcp_attempts attempts; Wi-Fi association may be unstable or the router may not be responding."
 fi
 
-echo "Waiting up to 10 seconds for an IPv4 address..."
-elapsed=0
-has_ipv4=false
-interface_status=""
-while [ "$elapsed" -lt 10 ]; do
-    if command -v ip >/dev/null 2>&1; then
-        interface_status="$(ip addr show wlan0 2>&1)"
-    else
-        interface_status="$(ifconfig wlan0 2>&1)"
-    fi
-    if busybox printf '%s\n' "$interface_status" |
-        grep -E 'inet (addr:)?[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' |
-        grep -vq '0\.0\.0\.0'; then
-        has_ipv4=true
-        break
-    fi
-    sleep 1
-    elapsed=$((elapsed + 1))
-done
-busybox printf '%s\n' "$interface_status"
-if [ "$has_ipv4" != "true" ]; then
-    fail "Wi-Fi did not receive an IPv4 address within 10 seconds."
+interface_status="$(get_wlan_status)"
+echo "Waiting for IPv4 configuration to settle..."
+sleep 2
+interface_status="$(get_wlan_status)"
+echo "$interface_status"
+if ! has_wlan_ipv4 "$interface_status"; then
+    fail "DHCP reported success but wlan0 has no usable IPv4 address."
 fi
 
 echo

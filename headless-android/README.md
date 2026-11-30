@@ -263,3 +263,8 @@ export ORBITX_WIFI_PASSWORD=mysecret
 4. Exits immediately after launching the background worker. `wifi-on.sh` logs
    to `/data/local/tmp/orbitx-wifi-on-<run-id>.log` on the dongle.
 
+## ADOPT to act like tmux but daemonless
+```bash
+GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0 \
+go build -trimpath -ldflags="-s -w" -o adopt-armv7 adopt.go
+```
